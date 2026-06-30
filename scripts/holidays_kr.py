@@ -9,10 +9,33 @@
 
 from __future__ import annotations
 
+import sys
+
+_MISSING_MSG = (
+    "[holiday] holidays 라이브러리를 불러오지 못했습니다. "
+    "공휴일 빨간 표시가 비활성화됩니다 — requirements.txt 설치 상태를 확인하세요 "
+    "(pip install -r requirements.txt)."
+)
+
 try:
     import holidays as _holidays
-except Exception:  # pragma: no cover - 라이브러리 미설치 시 안전 폴백
+except Exception:  # 라이브러리 미설치 — 조용히 넘기지 않고 즉시 경고
     _holidays = None
+
+_warned = False
+
+
+def _warn_missing_once() -> None:
+    """holidays 미로드를 운영자가 알 수 있게 stderr로 1회 경고."""
+    global _warned
+    if not _warned:
+        print(_MISSING_MSG, file=sys.stderr)
+        _warned = True
+
+
+# 라이브러리 import 자체가 실패하면 모듈 로드 시점에 즉시 1회 경고
+if _holidays is None:
+    _warn_missing_once()
 
 # 국경일이지만 관공서 공휴일(휴무일)이 아닌 항목 → 달력 빨간색 제외.
 # (holidays 라이브러리는 제헌절을 SouthKorea PUBLIC 으로 포함하지만 실제로는 휴무 아님)
@@ -25,9 +48,10 @@ def get_kr_holiday_days(year: int, month: int) -> set[int]:
 
     예) get_kr_holiday_days(2026, 3) -> {1, 2}  (삼일절 + 대체공휴일)
 
-    holidays 라이브러리가 없으면 빈 집합을 반환(렌더링은 중단되지 않음).
+    holidays 라이브러리가 없으면 경고 후 빈 집합을 반환(렌더링은 중단되지 않음).
     """
     if _holidays is None:
+        _warn_missing_once()
         return set()
 
     try:

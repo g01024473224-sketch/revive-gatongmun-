@@ -1,4 +1,5 @@
 """요구사항 1 — 공휴일 계산 단위 테스트."""
+import holidays_kr
 from holidays_kr import get_kr_holiday_days
 
 
@@ -35,3 +36,15 @@ def test_non_holiday_weekday_absent():
     # 3월에 평일이며 공휴일 아닌 날(예: 3/10)은 집합에 없어야 함
     days = get_kr_holiday_days(2026, 3)
     assert 10 not in days
+
+
+def test_missing_library_warns_not_silent(monkeypatch, capsys):
+    """라이브러리 미로드 시 조용히 무시하지 않고 stderr 경고 + 빈 집합."""
+    monkeypatch.setattr(holidays_kr, "_holidays", None)
+    monkeypatch.setattr(holidays_kr, "_warned", False)
+
+    result = holidays_kr.get_kr_holiday_days(2026, 3)
+
+    assert result == set()
+    err = capsys.readouterr().err
+    assert "holidays" in err and "requirements.txt" in err

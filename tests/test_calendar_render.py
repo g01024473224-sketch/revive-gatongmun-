@@ -118,3 +118,25 @@ def test_integration_xlsx(tmp_path):
         ws = wb2[sheet]
         red2 = [c for c in _find_day_cells(ws, 2) if _color_endswith(c, RED)]
         assert red2, f"{sheet}: 3/2 대체공휴일이 빨강이 아님"
+
+
+def test_integration_missing_class_block_blanks_progress_in_xlsx(tmp_path):
+    """시나리오 ③: 중3S2 블록 없음 + 개인 블록·평가 있음 → 개인 진도가 xlsx에 안 섞임."""
+    pg = make_progress([prog_block("중3A", "박태상", "박태상개인교재")])  # 반 블록 없음
+    mf = make_mathflat([
+        ("중학교", "3", "박태상", evals_block(weekly=[ev("이차방정식", 75, week=1)])),
+    ])
+    records = M.build_student_records(mf, pg)
+    t = [r for r in records if r["name"] == "박태상"][0]
+    assert t["progress"] is None and t["has_evaluations"] is True  # 평가는 있고 진도는 비움
+
+    wb = Workbook()
+    wb.remove(wb.active)
+    R.render_student_sheet(wb, t, 2026, 3, notice_text="● 테스트")
+    out = tmp_path / "blank.xlsx"
+    wb.save(out)
+
+    ws = load_workbook(out)[wb.sheetnames[0]]
+    all_text = "\n".join(str(c.value) for row in ws.iter_rows() for c in row if c.value)
+    assert "박태상개인교재" not in all_text   # 개인 진도 누출 금지
+    assert "수업 계획" not in all_text         # 진도 섹션 자체가 렌더되지 않음

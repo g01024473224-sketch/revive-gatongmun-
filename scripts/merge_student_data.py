@@ -375,6 +375,10 @@ def build_student_records(
     records: list[dict] = []
     roster_names: set[str] = set()
 
+    # 진도 비움 처리된 강제 적용 학생(반 블록 부재) — 운영자 경고용
+    overrides_blanked: list[str] = []        # roster엔 있으나 진도 비움
+    overrides_not_added: list[str] = []      # 개인 블록도 없어 force-add 못 함
+
     # ===== 1) 진도계획표 학생 = canonical roster =====
     for p in progress_students:
         name = p.get("name")
@@ -397,14 +401,16 @@ def build_student_records(
                 code = override_cls
                 level, grade = grade_to_level_grade(override_cls)
             else:
-                # 반 블록이 없음 → 다른 학생 진도를 끌어오지 않고 개인 블록만 사용(경고)
-                progress = p
-                progress_source = "self"
+                # 반 블록이 없음 → 개인/타반 진도를 절대 사용하지 않고 진도 영역을 비운다.
+                #   (요구사항: '중3S2 학생은 중3S2 계획표만 사용' — 개인 fallback 금지)
+                progress = None
+                progress_source = None
                 code = p["code"]
                 dev_warnings.append(
-                    f"'{override_cls}' 반 진도 블록을 진도계획표에서 찾지 못함 "
-                    f"— 강제 반 진도 미적용, 개인 블록으로 생성(개발 확인 필요)."
+                    f"🚨 '{override_cls}' 반 진도 블록이 진도계획표에 없음 "
+                    f"— 진도 영역을 비우고 생성(개인/타반 진도 미적용). 운영자 확인 필요."
                 )
+                overrides_blanked.append(name)
         else:
             progress = p
             progress_source = "self"
@@ -424,15 +430,16 @@ def build_student_records(
         ))
         roster_names.add(name)
 
-    # ===== 2) 진도계획표에 개인 블록은 없지만 반 블록이 있는 강제 적용 학생 force-add =====
-    overrides_missing_block: list[str] = []
+    # ===== 2) 강제 적용 학생 force-add (★ 반 블록이 실제로 존재할 때만) =====
+    # 개인 블록조차 없는 강제 대상은, 중3S2 반 블록이 진도계획표에 있을 때만 roster에 추가.
+    # 반 블록이 없으면 매쓰플랫/과거 데이터만으로 절대 부활시키지 않는다.
     for name, cls in CLASS_PROGRESS_OVERRIDES.items():
         if name in roster_names:
             continue
         block = class_blocks.get(cls)
         if block is None:
-            # 반 블록 없음 → 강제 추가하지 않음 (잘못된 진도 생성 방지)
-            overrides_missing_block.append(name)
+            # 반 블록 없음 → 강제 추가하지 않음 (잘못된 진도/부활 방지)
+            overrides_not_added.append(name)
             continue
         lg = grade_to_level_grade(cls)
         if not lg:
@@ -450,7 +457,7 @@ def build_student_records(
         ))
         roster_names.add(name)
 
-    # ===== 개발 로그 (학부모 출력 X) =====
+    # ===== 개발/운영자 로그 (학부모 출력 X — stderr → 실행 콘솔에 표시) =====
     excluded = [
         f"{lv} {gr} {nm}"
         for (lv, gr, nm) in mathflat_by_key.keys()
@@ -462,10 +469,12 @@ def build_student_records(
             f"{', '.join(excluded)}",
             file=sys.stderr,
         )
-    if overrides_missing_block:
+    if overrides_blanked or overrides_not_added:
         print(
-            f"[merge] ⚠️ 강제 반 진도({sorted(OVERRIDE_CLASS_CODES)}) 블록을 찾지 못해 "
-            f"강제 적용 불가한 학생: {overrides_missing_block}",
+            f"[merge] 🚨 강제 반 진도({sorted(OVERRIDE_CLASS_CODES)}) 블록을 진도계획표에서 "
+            f"찾지 못함. 진도 비움(roster 유지): {overrides_blanked or '없음'} / "
+            f"개인 블록 없어 미생성: {overrides_not_added or '없음'}. "
+            f"진도계획표에 반 블록이 있는지 운영자 확인 필요.",
             file=sys.stderr,
         )
 
