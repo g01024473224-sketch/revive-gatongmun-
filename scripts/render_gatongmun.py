@@ -30,6 +30,12 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+try:
+    from holidays_kr import get_kr_holiday_days
+except Exception:  # 헬퍼/라이브러리 미존재 시에도 렌더링은 계속 (공휴일 색상만 생략)
+    def get_kr_holiday_days(year: int, month: int) -> set:  # type: ignore
+        return set()
+
 # ---------- 픽셀 ↔ Excel 단위 변환 (원장님 Excel 실측) ----------
 # 실측 (2026-04-17):
 #   width 8.17 → 98px, width 5.25 → 63px
@@ -291,6 +297,9 @@ def render_calendar(ws: Worksheet, start_row: int, year: int, month: int,
     cal = calendar.Calendar(firstweekday=6)
     weeks = cal.monthdayscalendar(year, month)
 
+    # 대한민국 공휴일(대체공휴일 포함) — 해당 날짜 숫자를 빨간 글씨로 표시
+    holiday_days = get_kr_holiday_days(year, month)
+
     sc_idx = ord(start_col) - ord("A") + 1
     ec_idx = ord(end_col) - ord("A") + 1
     total_cols = ec_idx - sc_idx + 1
@@ -347,7 +356,9 @@ def render_calendar(ws: Worksheet, start_row: int, year: int, month: int,
         for di, day in enumerate(week):
             cs, ce = day_ranges[di]
             val = str(day) if day > 0 else ""
-            if di == 0:
+            # 공휴일은 평일/토요일이어도 빨간 글씨 (일요일 규칙과 동일 색)
+            is_holiday = day > 0 and day in holiday_days
+            if di == 0 or is_holiday:
                 font = day_font_sun
             elif di == 6:
                 font = day_font_sat

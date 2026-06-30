@@ -29,20 +29,23 @@ DIFFICULTY_LABELS = {
     5: "고난도",
 }
 
-# 반 강제 매핑 (진도계획표에 없어도 이 반으로 분류)
-# (학교급, 학년, 이름) → 학생 코드
-FORCED_CLASS = {
-    ("중학교", "3", "박태상"): "중3S2",
-    ("중학교", "3", "박관우"): "중3S2",
-    ("중학교", "3", "이정원"): "중3S2",
-    ("중학교", "3", "주소연"): "중3S2",
+# ---------- 반 진도 강제 적용 (CLASS_PROGRESS_OVERRIDES) ----------
+# 아래 학생들은 진도계획표의 "지정 반 블록"(학생코드 == 반코드) 진도를 **항상** 사용한다.
+# - 개인 진도 블록이 따로 있어도 반 블록이 우선이다.
+# - 진도의 원천은 "반코드(중3S2) 블록"이며, 특정 대표 학생 이름(예: 박관우)에 의존하지 않는다.
+#   (진도계획표에서 code == 반코드 인 블록을 찾아 사용 → 대표 학생이 바뀌어도 동작)
+# - 반 블록이 진도계획표에 없으면 다른 학생 진도를 대신 넣지 않고 경고만 남긴다.
+#
+# 반 인원/반명이 바뀌면 이 매핑만 수정하면 된다. (이름 → 반코드)
+CLASS_PROGRESS_OVERRIDES = {
+    "주소연": "중3S2",
+    "이정원": "중3S2",
+    "박태상": "중3S2",
+    "박관우": "중3S2",
 }
 
-# 반 단위 진도 공유 (해당 반의 진도가 없는 학생은 대표 학생 진도 사용)
-# 학생 코드 → 진도를 가져올 대표 학생 이름
-SHARED_PROGRESS_REPRESENTATIVE = {
-    "중3S2": "박관우",
-}
+# 위 매핑에 등장하는 반코드 집합 (진도계획표에서 반 블록을 찾을 때 사용)
+OVERRIDE_CLASS_CODES = set(CLASS_PROGRESS_OVERRIDES.values())
 
 
 def load_mathflat_all(output_dir: Path) -> dict:
@@ -234,171 +237,237 @@ def compute_student_analytics(activities: list[dict]) -> dict:
     }
 
 
+def _find_mathflat_evals(
+    mathflat_by_key: dict,
+    level: str,
+    grade,
+    name: str,
+) -> tuple[dict, str, str, str | None]:
+    """
+    진도계획표 학생(level, grade, name)에 해당하는 매쓰플랫 평가 데이터를 찾는다.
+
+    반환: (evals_dict, eval_level, eval_grade, dev_warning)
+      - evals_dict: weekly_evals / unit_evals / all_activities 를 담은 dict (없으면 빈 dict)
+      - eval_level/eval_grade: 전국평균 키 매칭에 쓸 매쓰플랫 기준 학교급/학년
+      - dev_warning: 학년 불일치 등 개발 확인용 메시지 (학부모 출력 X) 또는 None
+    """
+    key = (level, str(grade), name)
+    if key in mathflat_by_key:
+        return mathflat_by_key[key], level, str(grade), None
+
+    # 학년이 달라도 동명이 1명뿐이면 같은 학생으로 보고 평가 연결 (개발 경고만)
+    same_name = [(k, v) for k, v in mathflat_by_key.items() if k[2] == name]
+    if len(same_name) == 1:
+        (lv, gr, _), evals = same_name[0]
+        warn = (
+            f"매쓰플랫 학년({lv} {gr})과 진도계획표 학년({level} {grade}) 불일치 "
+            f"— 진도계획표 기준으로 생성, 평가는 동명 학생 데이터 연결."
+        )
+        return evals, lv, gr, warn
+
+    # 평가 데이터 없음 (진도만 있는 학생 → 레이아웃 B) 또는 동명 다수로 모호
+    empty = {"weekly_evals": [], "unit_evals": [], "all_activities": []}
+    return empty, level, str(grade), None
+
+
+def _build_record(
+    *,
+    code: str,
+    name: str,
+    level: str,
+    grade,
+    progress: dict | None,
+    progress_source: str | None,
+    evals: dict,
+    eval_level: str,
+    eval_grade: str,
+    avg_table: dict,
+    dev_warnings: list[str],
+) -> dict:
+    """한 학생의 최종 가통문 레코드 생성 (평가 정렬 + 전국평균 + 분석 + 시험대비 플래그)."""
+    weekly = sorted(
+        evals.get("weekly_evals", []),
+        key=lambda e: (e.get("주차") or 99, e.get("재시차수", 0), e.get("날짜") or ""),
+    )
+    unit = sorted(
+        evals.get("unit_evals", []),
+        key=lambda e: (e.get("단원명") or "", e.get("재시차수", 0), e.get("날짜") or ""),
+    )
+
+    # 각 평가에 전국 평균 붙이기 (90% 이상은 85%로 고정 — MAX_DISPLAYED_AVG)
+    # ※ 평균 키는 매쓰플랫 기준 학교급/학년(eval_level/eval_grade)을 사용해 일관성 유지
+    for lst in (weekly, unit):
+        for e in lst:
+            key = (eval_level, eval_grade, e["단원명"])
+            avg = avg_table.get(key, DEFAULT_AVG_FALLBACK)
+            if avg >= 90:
+                avg = int(MAX_DISPLAYED_AVG)
+            e["전국평균"] = avg
+
+    analytics = compute_student_analytics(evals.get("all_activities", []))
+    pending_retests = detect_pending_retests(weekly, unit)
+
+    # 시험대비 모드 (1) plan: 진도계획표에 "시험대비" → 이번 달 시험 계획 ("~할 예정")
+    test_prep_plan = False
+    if progress:
+        for role in progress.get("roles", []):
+            all_content = list(role.get("주차별", {}).values()) + [role.get("교재", "")]
+            for c in all_content:
+                if "시험" in str(c) and "대비" in str(c):
+                    test_prep_plan = True
+                    break
+
+    # (2) done: 매쓰플랫에 시험 대비 흔적 → 이미 진행 ("~했습니다")
+    test_prep_done = detect_test_prep_done(evals.get("all_activities", []))
+
+    return {
+        "code": code,
+        "name": name,
+        "school_level": level,
+        "grade": str(grade),
+        "progress": progress,            # None or full progress dict
+        "progress_source": progress_source,  # 진도 출처 (디버그용, 학부모 출력 X)
+        "weekly_evals": weekly,
+        "unit_evals": unit,
+        "analytics": analytics,
+        "pending_retests": pending_retests,
+        "test_prep_plan": test_prep_plan,
+        "test_prep_done": test_prep_done,
+        "warnings": [],            # 학부모 출력용 경고 (현재 사용 안 함)
+        "dev_warnings": dev_warnings,  # 개발 확인용 (렌더링 X)
+        "has_evaluations": bool(weekly or unit),
+        "has_progress": progress is not None,
+    }
+
+
 def build_student_records(
     all_mathflat: dict,
     progress_data: dict,
 ) -> list[dict]:
     """
     매쓰플랫 + 진도계획표를 병합하여 학생별 통합 레코드 생성.
+
+    ★ 가통문 생성 대상(roster)의 단일 기준은 **현재 진도계획표** 다.
+      - 진도계획표 학생 블록으로 인식된 학생만 가통문을 생성한다.
+      - 매쓰플랫은 그 학생의 평가 데이터를 보완하는 입력일 뿐, 학생을 새로 만들지 않는다.
+      - 매쓰플랫에만 있고 진도계획표에 없는 학생(퇴원·과거 학생)은 조용히 제외(개발 로그).
+      - 진도계획표에만 있고 평가가 없는 학생은 유지 → 레이아웃 B(평가 없음).
+
+    ★ 반 진도 강제 적용(CLASS_PROGRESS_OVERRIDES):
+      - 지정 학생은 진도계획표의 반코드(예: 중3S2) 블록 진도를 항상 사용.
+      - 반 블록이 없으면 다른 학생 진도를 대입하지 않고 경고만 남긴다.
     """
     import re  # local import for regex usage
     globals()["re"] = re  # compute_student_analytics에서도 쓰기 위함
-    records: list[dict] = []
 
-    # 매쓰플랫 학생 키: (학교급, 학년, 이름)
     mathflat_by_key = all_mathflat["by_grade_name"]
-
-    # 진도계획표 학생 인덱스: 이름 → [학생정보...]
-    progress_by_name: dict[str, list[dict]] = defaultdict(list)
-    # 진도계획표 학생 인덱스: 코드 → [학생정보...]  (반 공유용)
-    progress_by_code: dict[str, list[dict]] = defaultdict(list)
-    for s in progress_data.get("students", []):
-        progress_by_name[s["name"]].append(s)
-        progress_by_code[s["code"]].append(s)
-
-    # 전국 평균 테이블
     avg_table = compute_national_averages(all_mathflat["raw"])
+    progress_students = progress_data.get("students", [])
 
-    # 매쓰플랫 기준으로 순회 (매쓰플랫 학년 우선)
-    used_progress_keys = set()
+    # 반 블록(반코드 == 학생코드) 인덱스 — 강제 적용 학생의 진도 원천.
+    # 같은 반코드 블록이 여러 개면 첫 번째를 반 진도로 사용(특정 대표 이름에 의존하지 않음).
+    class_blocks: dict[str, dict] = {}
+    for p in progress_students:
+        c = p.get("code")
+        if c in OVERRIDE_CLASS_CODES and c not in class_blocks:
+            class_blocks[c] = p
 
-    for (level, grade, name), evals in mathflat_by_key.items():
-        warnings: list[str] = []
+    records: list[dict] = []
+    roster_names: set[str] = set()
 
-        # 진도 데이터 매칭
-        progress_candidates = progress_by_name.get(name, [])
-        progress = None
+    # ===== 1) 진도계획표 학생 = canonical roster =====
+    for p in progress_students:
+        name = p.get("name")
+        lg = grade_to_level_grade(p.get("code", ""))
+        if not name or not lg:
+            continue
+        if name in roster_names:
+            continue  # 동명 중복 방지 (parse_progress가 이미 1차 dedup)
 
-        # 학년 일치 먼저 시도
-        for p in progress_candidates:
-            p_lg = grade_to_level_grade(p["code"])
-            if p_lg and p_lg == (level, int(grade)):
+        level, grade = lg
+        dev_warnings: list[str] = []
+        override_cls = CLASS_PROGRESS_OVERRIDES.get(name)
+
+        if override_cls:
+            block = class_blocks.get(override_cls)
+            if block is not None:
+                # 반 블록 우선 — 개인 블록이 있어도 반 진도를 사용
+                progress = block
+                progress_source = override_cls
+                code = override_cls
+                level, grade = grade_to_level_grade(override_cls)
+            else:
+                # 반 블록이 없음 → 다른 학생 진도를 끌어오지 않고 개인 블록만 사용(경고)
                 progress = p
-                break
-
-        # 학년 불일치 — 유일한 후보라면 사용하고 경고
-        if progress is None and len(progress_candidates) == 1:
-            p = progress_candidates[0]
-            p_lg = grade_to_level_grade(p["code"])
-            if p_lg:
-                warnings.append(
-                    f"진도계획표의 학생코드 '{p['code']}'와 매쓰플랫의 학년 '{level} {grade}'이 불일치. "
-                    f"매쓰플랫 기준으로 생성."
+                progress_source = "self"
+                code = p["code"]
+                dev_warnings.append(
+                    f"'{override_cls}' 반 진도 블록을 진도계획표에서 찾지 못함 "
+                    f"— 강제 반 진도 미적용, 개인 블록으로 생성(개발 확인 필요)."
                 )
-            progress = p
-
-        # 강제 반 매핑 확인: 진도 없는 학생이지만 공유 반이면 대표 학생의 진도 사용
-        forced_code = FORCED_CLASS.get((level, str(grade), name))
-        if progress is None and forced_code:
-            rep_name = SHARED_PROGRESS_REPRESENTATIVE.get(forced_code)
-            if rep_name:
-                for p in progress_by_code.get(forced_code, []):
-                    if p["name"] == rep_name:
-                        progress = p  # 대표 학생의 진도를 공유
-                        break
-                # 대표 찾지 못하면 같은 반 아무 진도라도 사용
-                if progress is None and progress_by_code.get(forced_code):
-                    progress = progress_by_code[forced_code][0]
-
-        # 아예 매칭 실패 — 매쓰플랫에만 존재
-        if progress is None and not forced_code:
-            warnings.append("진도계획표에 학생이 없음. 평가 섹션만 생성됨.")
-
-        if progress is not None:
-            used_progress_keys.add((progress["code"], progress["name"]))
-
-        # 평가 정리 (재시 포함, 단원별/주차별 정렬)
-        weekly = sorted(
-            evals.get("weekly_evals", []),
-            key=lambda e: (e.get("주차") or 99, e.get("재시차수", 0), e.get("날짜") or ""),
-        )
-        unit = sorted(
-            evals.get("unit_evals", []),
-            key=lambda e: (e.get("단원명") or "", e.get("재시차수", 0), e.get("날짜") or ""),
-        )
-
-        # 각 평가에 전국 평균 붙이기 (90% 이상은 85%로 고정 — MAX_DISPLAYED_AVG)
-        for lst in (weekly, unit):
-            for e in lst:
-                key = (level, grade, e["단원명"])
-                avg = avg_table.get(key, DEFAULT_AVG_FALLBACK)
-                if avg >= 90:
-                    avg = int(MAX_DISPLAYED_AVG)
-                e["전국평균"] = avg
-
-        # 학생 코드: 강제 매핑 > 진도계획표 > 학년만
-        if forced_code:
-            code = forced_code
-        elif progress:
-            code = progress["code"]
         else:
-            code = f"{'초중고'['초중고'.index(level[0])]}{grade}"
+            progress = p
+            progress_source = "self"
+            code = p["code"]
 
-        # 분석 데이터 (all_activities 기반)
-        analytics = compute_student_analytics(evals.get("all_activities", []))
+        evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
+            mathflat_by_key, level, grade, name
+        )
+        if ev_warn:
+            dev_warnings.append(ev_warn)
 
-        # 재시 예정 감지 (70점 미만인데 재시 안 친 학습지)
-        pending_retests = detect_pending_retests(weekly, unit)
+        records.append(_build_record(
+            code=code, name=name, level=level, grade=grade,
+            progress=progress, progress_source=progress_source,
+            evals=evals, eval_level=ev_level, eval_grade=ev_grade,
+            avg_table=avg_table, dev_warnings=dev_warnings,
+        ))
+        roster_names.add(name)
 
-        # 시험대비 모드 감지 (두 가지 구분)
-        # (1) plan: 진도계획표에 "시험대비" → 이번 달에 시험을 치를 계획 ("~할 예정")
-        test_prep_plan = False
-        if progress:
-            for role in progress.get("roles", []):
-                all_content = list(role.get("주차별", {}).values()) + [role.get("교재", "")]
-                for c in all_content:
-                    if "시험" in str(c) and "대비" in str(c):
-                        test_prep_plan = True
-                        break
+    # ===== 2) 진도계획표에 개인 블록은 없지만 반 블록이 있는 강제 적용 학생 force-add =====
+    overrides_missing_block: list[str] = []
+    for name, cls in CLASS_PROGRESS_OVERRIDES.items():
+        if name in roster_names:
+            continue
+        block = class_blocks.get(cls)
+        if block is None:
+            # 반 블록 없음 → 강제 추가하지 않음 (잘못된 진도 생성 방지)
+            overrides_missing_block.append(name)
+            continue
+        lg = grade_to_level_grade(cls)
+        if not lg:
+            continue
+        level, grade = lg
+        evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
+            mathflat_by_key, level, grade, name
+        )
+        dev_warnings = [ev_warn] if ev_warn else []
+        records.append(_build_record(
+            code=cls, name=name, level=level, grade=grade,
+            progress=block, progress_source=cls,
+            evals=evals, eval_level=ev_level, eval_grade=ev_grade,
+            avg_table=avg_table, dev_warnings=dev_warnings,
+        ))
+        roster_names.add(name)
 
-        # (2) done: 매쓰플랫에 시험 대비 흔적 → 이미 진행 ("~했습니다")
-        test_prep_done = detect_test_prep_done(evals.get("all_activities", []))
-
-        records.append({
-            "code": code,
-            "name": name,
-            "school_level": level,
-            "grade": grade,
-            "progress": progress,  # None or full progress dict
-            "weekly_evals": weekly,
-            "unit_evals": unit,
-            "analytics": analytics,
-            "pending_retests": pending_retests,
-            "test_prep_plan": test_prep_plan,  # 앞으로 할 계획 (가통문 배포 시점 기준 미래)
-            "test_prep_done": test_prep_done,  # 이미 한 활동 (가통문 배포 시점 기준 과거)
-            "warnings": warnings,
-            "has_evaluations": bool(weekly or unit),
-            "has_progress": progress is not None,
-        })
-
-    # 진도계획표에만 있는 학생 (매쓰플랫에 평가 없음)
-    for name, candidates in progress_by_name.items():
-        for p in candidates:
-            key = (p["code"], p["name"])
-            if key in used_progress_keys:
-                continue
-            # 이미 매쓰플랫과 매칭된 다른 코드의 동명 학생이 있으면 스킵 판단
-            if any(name == r["name"] for r in records):
-                # 동명 매쓰플랫 학생이 다른 학년에 존재 — 별개로 추가
-                pass
-
-            lg = grade_to_level_grade(p["code"])
-            if not lg:
-                continue
-            level, grade = lg
-            records.append({
-                "code": p["code"],
-                "name": p["name"],
-                "school_level": level,
-                "grade": str(grade),
-                "progress": p,
-                "weekly_evals": [],
-                "unit_evals": [],
-                "analytics": compute_student_analytics([]),
-                "warnings": [],  # 평가 없음 → 레이아웃 B (큰 달력)
-                "has_evaluations": False,
-                "has_progress": True,
-            })
+    # ===== 개발 로그 (학부모 출력 X) =====
+    excluded = [
+        f"{lv} {gr} {nm}"
+        for (lv, gr, nm) in mathflat_by_key.keys()
+        if nm not in roster_names
+    ]
+    if excluded:
+        print(
+            f"[merge] 진도계획표 미존재로 제외된 매쓰플랫 학생 {len(excluded)}명: "
+            f"{', '.join(excluded)}",
+            file=sys.stderr,
+        )
+    if overrides_missing_block:
+        print(
+            f"[merge] ⚠️ 강제 반 진도({sorted(OVERRIDE_CLASS_CODES)}) 블록을 찾지 못해 "
+            f"강제 적용 불가한 학생: {overrides_missing_block}",
+            file=sys.stderr,
+        )
 
     # 정렬: 학교급 → 학년 → 학생코드
     level_order = {"초등학교": 0, "중학교": 1, "고등학교": 2}
