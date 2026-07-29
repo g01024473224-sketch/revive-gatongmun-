@@ -91,6 +91,23 @@ def parse_student_code(val: Any) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+# 공유 반 블록 헤더: 학생 이름 없이 **반 코드만** 적힌 셀 (예: "중3S2").
+# 여러 학생이 같은 진도를 공유하는 반은 전용 탭에 코드만 적어 두는데,
+# is_student_name()은 이름을 요구하므로 이런 블록을 전혀 보지 못했다.
+# 일반 설명문을 반 코드로 오인하지 않도록 글자 수와 형태를 좁게 제한한다.
+SHARED_CLASS_CODE_RE = re.compile(r"^(초|중|고)\d[A-Za-z]{1,2}\d{0,2}$")
+
+
+def is_shared_class_header(val: Any) -> bool:
+    """학생 이름 없이 반 코드만 적힌 공유 반 블록 헤더인지."""
+    return bool(SHARED_CLASS_CODE_RE.match(norm(val)))
+
+
+def parse_shared_class_code(val: Any) -> str | None:
+    s = norm(val)
+    return s if SHARED_CLASS_CODE_RE.match(s) else None
+
+
 def parse_tab(ws, target_month: int | None = None) -> list[dict]:
     """
     탭 하나에서 학생 블록 스캔 → 각 학생의 **첫 번째 월 블록**만 추출.
@@ -107,23 +124,37 @@ def parse_tab(ws, target_month: int | None = None) -> list[dict]:
             row.append(ws.cell(r, c).value)
         grid.append(row)
 
-    # 1단계: 학생 블록 헤더 찾기 (학생명 셀 위치)
+    # 1단계: 블록 헤더 찾기
+    #   (a) 개인 학생 블록 — "중1U2 고하율" 처럼 코드 + 이름
+    #   (b) 공유 반 블록   — "중3S2" 처럼 코드만 (여러 학생이 같은 진도를 공유)
     blocks = []
     for r in range(1, max_row + 1):
         for c in range(1, max_col + 1):
-            if is_student_name(grid[r][c]):
-                parsed = parse_student_code(grid[r][c])
+            cell = grid[r][c]
+            if is_student_name(cell):
+                parsed = parse_student_code(cell)
                 if parsed:
-                    blocks.append({"row": r, "col": c, "code": parsed[0], "name": parsed[1]})
+                    blocks.append({"row": r, "col": c, "code": parsed[0],
+                                   "name": parsed[1], "is_shared_class": False})
+            elif is_shared_class_header(cell):
+                code = parse_shared_class_code(cell)
+                if code:
+                    blocks.append({"row": r, "col": c, "code": code,
+                                   "name": "", "is_shared_class": True})
 
-    # 같은 이름이 여러 번 나오면 (과거 학년 블록) 맨 위(첫 등장)만 유지
-    seen = {}
+    # 중복 제거: 개인 블록은 이름 기준, 공유 반 블록은 반 코드 기준 (첫 등장만 유지)
+    seen_names, seen_codes = set(), set()
     unique_blocks = []
     for b in blocks:
-        key = b["name"]
-        if key not in seen:
-            seen[key] = True
-            unique_blocks.append(b)
+        if b["is_shared_class"]:
+            if b["code"] in seen_codes:
+                continue
+            seen_codes.add(b["code"])
+        else:
+            if b["name"] in seen_names:
+                continue
+            seen_names.add(b["name"])
+        unique_blocks.append(b)
     blocks = unique_blocks
 
     # 2단계: 각 블록에서 위쪽 월 블록 데이터만 추출
@@ -285,6 +316,7 @@ def parse_tab(ws, target_month: int | None = None) -> list[dict]:
                 "month": month_val,
                 "roles": roles,
                 "source_row": b["row"],
+                "is_shared_class": b.get("is_shared_class", False),
             }
             if warnings:
                 entry["parse_warnings"] = warnings
@@ -310,14 +342,22 @@ def parse_progress_workbook(
             s["year"] = target_year
         all_students.extend(tab_results)
 
-    # 같은 이름 중복 제거 (첫 등장 = 최신 탭 기준)
-    seen = {}
+    # 중복 제거 (첫 등장 = 최신 탭 기준)
+    #   개인 블록은 이름 기준, 공유 반 블록은 반 코드 기준.
+    #   ※ 공유 반 블록은 name이 빈 문자열이라 이름으로 dedup하면 서로 충돌해
+    #     첫 번째 반 하나만 살아남는다.
+    seen_names, seen_codes = set(), set()
     deduped = []
     for s in all_students:
-        key = s["name"]
-        if key not in seen:
-            seen[key] = True
-            deduped.append(s)
+        if s.get("is_shared_class"):
+            if s["code"] in seen_codes:
+                continue
+            seen_codes.add(s["code"])
+        else:
+            if s["name"] in seen_names:
+                continue
+            seen_names.add(s["name"])
+        deduped.append(s)
 
     return {
         "source_file": Path(xlsx_path).name,

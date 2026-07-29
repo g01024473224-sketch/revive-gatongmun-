@@ -500,17 +500,24 @@ def progress_roster_names(progress_data: dict) -> set[str]:
 
 
 def find_class_blocks(progress_data: dict) -> dict[str, dict]:
-    """진도계획표에서 반 블록(학생코드 == 반코드)을 찾아 {반코드: 블록}으로 반환.
+    """진도계획표에서 공유 반 블록을 찾아 {반코드: 블록}으로 반환.
 
-    같은 반코드 블록이 여러 개면 첫 번째를 사용한다. 반 블록은 특정 대표 학생
-    이름이 아니라 **반코드**로 식별하므로, 반 대표가 바뀌어도 동작한다.
+    두 가지 표기를 모두 인정한다.
+      (a) 전용 공유 반 블록 — 학생 이름 없이 반 코드만 ("중3S2")  ← 우선
+      (b) 과거 표기        — 반 코드 + 대표 학생 이름 ("중3S2 박관우")
+
+    (a)가 있으면 (a)를 쓴다. 특정 대표 학생 이름에 의존하지 않으므로
+    대표 학생이 바뀌거나 개인 블록이 정리돼도 반 진도를 계속 찾을 수 있다.
     """
-    blocks: dict[str, dict] = {}
+    shared: dict[str, dict] = {}
+    legacy: dict[str, dict] = {}
     for p in progress_data.get("students", []):
         code = p.get("code")
-        if code in OVERRIDE_CLASS_CODES and code not in blocks:
-            blocks[code] = p
-    return blocks
+        if code not in OVERRIDE_CLASS_CODES:
+            continue
+        target = shared if p.get("is_shared_class") else legacy
+        target.setdefault(code, p)
+    return {**legacy, **shared}      # 전용 공유 반 블록이 우선
 
 
 def valid_shared_class_students(progress_data: dict) -> dict[str, str]:
@@ -688,6 +695,11 @@ def build_student_records(
         dev_warnings: list[str] = []
         override_cls = overrides_by_norm.get(norm_name)
 
+        # 공유 반 학생은 반 블록이 있으면 2)에서 **네 명 모두 동일하게** 처리한다.
+        # (여기서 개인 블록으로 먼저 잡히면 그 학생만 다른 경로를 타게 되므로 건너뛴다)
+        if override_cls and class_blocks.get(override_cls) is not None:
+            continue
+
         if override_cls:
             block = class_blocks.get(override_cls)
             if block is not None:
@@ -747,12 +759,16 @@ def build_student_records(
         evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
             mathflat_index, level, grade, name
         )
-        records.append(_build_record(
+        rec = _build_record(
             code=cls, name=name, level=level, grade=grade,
             progress=block, progress_source=cls,
             evals=evals, eval_level=ev_level, eval_grade=ev_grade,
             avg_table=avg_table, dev_warnings=[ev_warn] if ev_warn else [],
-        ))
+        )
+        # 네 학생 모두 동일한 경로·동일한 표기 (특정 대표 학생 예외 없음)
+        rec["roster_source"] = "progress_shared_class"
+        rec["shared_class_code"] = cls
+        records.append(rec)
         roster_names.add(norm)
 
     # ===== 개발/운영자 로그 (학부모 출력 X — stderr → 실행 콘솔에 표시) =====
