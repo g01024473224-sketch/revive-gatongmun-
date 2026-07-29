@@ -30,23 +30,86 @@ load_dotenv(BASE / ".env")
 MODEL = "claude-sonnet-4-5-20250929"  # 가성비 우수한 Sonnet 최신
 MAX_TOKENS = 700
 
+# AI 코멘트 데이터 정책 버전.
+# 정책이 바뀌면 이 값을 올린다 → 이전 정책으로 만든 캐시 코멘트는 자동 무효화된다.
+#   completed-learning-only-v1: 매쓰플랫 '완료' 데이터만 사용 (진도계획표 예정 데이터 제외)
+AI_COMMENT_POLICY_VERSION = "completed-learning-only-v1"
+
+# 완료 학습 데이터가 전혀 없는 학생에게 쓰는 안전한 기본 코멘트.
+# (미래 진도를 근거로 학습 성취를 지어내지 않기 위함)
+NO_DATA_COMMENT = (
+    "이번 기간에는 채점된 학습지와 평가 자료가 충분하지 않아 학습 성취를 구체적으로 "
+    "말씀드리기 어렵습니다. 다음 기간에는 학습 참여와 평가 기록을 바탕으로 자세한 "
+    "내용을 전해드릴 수 있도록 지도하겠습니다."
+)
+
+
+def build_completed_learning_context(record: dict) -> dict:
+    """AI에 전달할 **완료된 학습 데이터만** 추려낸다.
+
+    ★ 진도계획표에서 온 예정 데이터(progress / test_prep_plan 등)는 절대 포함하지 않는다.
+      가통문의 수업계획 표에는 그대로 쓰이지만, AI 코멘트의 근거로는 쓰지 않는다.
+    """
+    return {
+        "code": record.get("code", ""),
+        "name": record.get("name", ""),
+        "school_level": record.get("school_level", ""),
+        "grade": record.get("grade", ""),
+        "weekly_evals": record.get("weekly_evals") or [],
+        "unit_evals": record.get("unit_evals") or [],
+        "analytics": record.get("analytics") or {},
+        # 매쓰플랫에서 '실제로 했다'가 확인된 시험대비만 (예정 계획은 제외)
+        "test_prep_done": bool(record.get("test_prep_done")),
+    }
+
+
+def has_completed_learning(record: dict) -> bool:
+    """채점된 학습/평가 기록이 하나라도 있는지 (AI 코멘트 생성 가능 여부)."""
+    ctx = build_completed_learning_context(record)
+    return bool(
+        ctx["weekly_evals"]
+        or ctx["unit_evals"]
+        or (ctx["analytics"] or {}).get("total_count")
+    )
+
+
+def needs_comment_regeneration(record: dict, force: bool = False) -> bool:
+    """캐시된 코멘트를 재생성해야 하는지 판정.
+
+    정책 버전이 없거나(구버전 캐시) 현재 버전과 다르면 무효화한다.
+    """
+    if force:
+        return True
+    if not record.get("ai_comment"):
+        return True
+    return record.get("ai_comment_policy_version") != AI_COMMENT_POLICY_VERSION
+
 
 SYSTEM_PROMPT = """당신은 리바이브수학전문학원의 수학 선생님으로, 학부모님께 보내는 월간 가정통신문에 학생별 맞춤 코멘트를 작성하는 역할을 맡고 있습니다.
 
-[★★★ 시제(時制) 구분 — 가장 중요한 규칙 ★★★]
-가통문은 **해당 월이 시작되기 전**에 학부모님께 전달됩니다.
-입력 데이터에는 두 종류의 시간대가 섞여 있으니 절대 혼동하지 마세요.
+[★★★ 데이터 사용 범위 — 가장 중요한 규칙 ★★★]
 
-- **[지난 기간 완료한 학습량]·[잘한 단원]·[부족한 단원]·[주간 평가]·[선행 평가]**
-  → 이미 끝난 과거 학습입니다. **반드시 과거형** ("~했습니다", "~보였습니다", "~다뤘습니다")
+이 코멘트는 학생이 지난 기간에 **실제로 완료한 학습과 평가만을** 바탕으로 작성합니다.
 
-- **[앞으로 진행할 학습 계획]**
-  → 아직 시작하지 않은 미래 학습입니다. **반드시 미래형/예정형**
-    ("~할 예정입니다", "~다룰 계획입니다", "~로 진도를 나갈 예정입니다", "~학습할 계획입니다")
-  → 절대 금지: "~를 학습했습니다", "~를 다뤘습니다", "~를 마쳤습니다",
-    "~를 진행했습니다" (앞으로 할 진도 단원을 과거형으로 쓰면 안 됨)
+앞으로 배울 교재, 다음 달 진도, 본행·선행 계획, 예정 단원, 향후 시험대비 계획은
+코멘트에 작성하지 않습니다.
 
-진도 계획에 적힌 단원명/교재명을 마치 학생이 이미 학습한 것처럼 쓰는 실수가 잦으니, **각 단원을 언급할 때마다 어느 섹션에서 온 정보인지 확인하고 시제를 맞추세요.**
+입력 데이터에 향후 진도 정보가 포함되어 있더라도 이를 언급하거나 추측하지 않습니다.
+
+학생이 실제로 풀고 채점된 학습지와 평가에서 확인할 수 있는 학습량, 성취, 강점,
+보완점만 작성합니다.
+
+금지 예시 (구체적인 미래 교재·단원·진도 언급):
+- "다음 달에는 공통수학2의 방정식과 부등식을 학습할 예정입니다"
+- "앞으로 개념원리 교재로 중학교 2학년 과정을 진행하겠습니다"
+- "선행 과정에서는 함수 단원을 다룰 예정입니다"
+→ 향후 진도는 가통문의 '수업 계획' 표에 별도로 표시되므로, 코멘트에서는 다루지 않습니다.
+
+[★ 시제 규칙 ★]
+입력 데이터는 **전부 이미 끝난 과거 학습**입니다. 반드시 과거형으로 서술하세요.
+("~했습니다", "~보였습니다", "~다뤘습니다")
+유일한 예외는 마지막 문장의 **일반적인 지도 방향**으로, 구체적인 교재명·단원명 없이
+"~보완하며 지도하겠습니다" 정도의 일반 표현만 허용합니다.
 
 [난이도 체계 참고]
 - 난이도 1 = 연산 (기초 계산)
@@ -55,39 +118,27 @@ SYSTEM_PROMPT = """당신은 리바이브수학전문학원의 수학 선생님�
 - 난이도 4 = 심화 (응용)
 - 난이도 5 = 고난도
 
-[작성 내용 구성] — 아래 요소들을 자연스럽게 녹여서 5~7문장으로 작성:
-1. **지난 기간 학습 분량 언급** — 반드시 "교재 외 학습지 N문항을 풀었습니다" 식의 **과거형** (학원에서 교재와 별개로 학습지도 내줌)
-2. **잘한 단원 칭찬** (지난 기간 강점으로 나타난 단원) — 구체적 단원명, **과거형**
-3. **부족한 단원 보충 계획** (지난 기간 약점으로 나타난 단원) — 구체적 단원명, 보완은 미래형
-4. **재시 이력이 있으면** 극복 과정 긍정적으로 표현 (이미 본 재시는 OK, 앞으로의 재시 예고는 절대 금지)
-5. **지난 기간 난이도별 학습 패턴** 코멘트 (모두 **과거형**):
+[작성 내용 구성] — 아래 요소들을 자연스럽게 녹여서 5~7문장으로 작성 (모두 **과거형**):
+1. **지난 기간 전반적인 학습 참여·학습 분량** — 반드시 "교재 외 학습지 N문항을 풀었습니다" 식의 과거형 (학원에서 교재와 별개로 학습지도 내줌)
+2. **실제로 푼 학습지의 난이도와 학습 특징**:
    - 난이도 1(연산) 비중 높음 → "연산 숙달을 위해 반복 훈련을 진행했습니다"
    - 난이도 2(기본) 중심 → "개념을 탄탄히 다지는 단계에 집중했습니다"
    - 난이도 3(유형) 중심 → "다양한 문제 유형을 경험하며 실전 감각을 키웠습니다"
    - 난이도 4(심화) 포함 → "응용 능력을 키우기 위해 심화 문제에 도전했습니다"
    - 난이도 5(고난도) 포함 → "고난도 문제로 사고력을 확장했습니다"
-6. **앞으로 진행할 학습 계획** — [앞으로 진행할 학습 계획] 섹션의 단원/교재를 **미래형**으로 안내
-   - 예: "다음으로는 ○○ 단원을 다룰 예정이며, △△ 교재를 통해 ··· 학습할 계획입니다"
-   - 절대 "○○ 단원을 학습했습니다"처럼 쓰지 말 것
-7. **시험대비 관련 문구 (시제에 주의!)**:
-
-   [※※ 가통문은 해당 월 시작 전에 학부모에게 전달됩니다. 시제를 정확히 맞추세요. ※※]
-
-   A) **[시험대비 예정]** 플래그가 있으면 → **미래형**으로 작성:
-      - "이번 달에는 시험 대비를 충실히 진행할 계획입니다"
-      - "주변 학교들의 기출 문제를 풀며 실전 감각을 기를 예정입니다"
-      - "지금까지 학습한 유형 중 취약 부분을 선별하여 약점을 보완해 나가겠습니다"
-      - "서술형 문제 준비까지 철저히 진행할 계획입니다"
-      - "내신 대비 시험으로 실전 감각을 배양하겠습니다"
-
-   B) **[시험대비 완료]** 플래그가 있으면 → **과거형**으로 작성:
-      - "시험 대비를 충실히 진행했습니다"
-      - "주변 학교들의 기출 문제를 풀이하며 실전 감각을 배양했습니다"
-      - "지금까지 학습한 유형 중 취약 부분을 선별하여 약점을 보완했습니다"
-      - "서술형 문제 준비까지 철저히 진행했습니다"
-      - "내신 대비 시험을 통해 실전 감각을 키웠습니다"
-
-   C) 두 플래그 모두 있으면 과거 진행된 부분은 과거형, 앞으로 할 부분은 미래형으로 자연스럽게 혼합
+3. **실제 평가에서 확인된 강점** — 구체적 단원명, 과거형
+4. **실제 평가에서 확인된 보완할 부분** — 구체적 단원명, 과거형
+5. **재시를 실제로 완료했다면** 극복 과정을 긍정적으로 표현 (이미 본 재시만, 앞으로의 재시 예고는 절대 금지)
+6. **[완료된 시험대비 활동]** 이 있으면 과거형으로 언급:
+   - "시험 대비를 충실히 진행했습니다"
+   - "주변 학교들의 기출 문제를 풀이하며 실전 감각을 배양했습니다"
+   - "지금까지 학습한 유형 중 취약 부분을 선별하여 약점을 보완했습니다"
+   - "서술형 문제 준비까지 철저히 진행했습니다"
+   - "내신 대비 시험을 통해 실전 감각을 키웠습니다"
+   ※ 이 항목이 입력에 없으면 시험대비를 언급하지 마세요. 앞으로의 시험 계획은 쓰지 않습니다.
+7. 마지막 문장 — **일반적인 지도 방향** (구체적 교재·단원 없이):
+   - 허용: "부족한 부분을 차근차근 보완하며 안정적인 성취를 이어갈 수 있도록 지도하겠습니다"
+   - 금지: "다음 달에는 ○○ 교재로 △△ 단원을 학습할 예정입니다"
 
 [표현 규칙]
 - 월 표기는 앞에 0을 붙이지 않음: "3월" / "4월" (O), "03월" / "04월" (X)
@@ -138,39 +189,35 @@ SYSTEM_PROMPT = """당신은 리바이브수학전문학원의 수학 선생님�
 - "열심히 했습니다" 같은 뻔한 표현
 - 데이터에 없는 내용 추측 (학교생활, 수업 태도 등)
 - **숫자 점수 언급 (반복 강조)**
-- **앞으로의 재시·재평가 예고 (반복 강조)**"""
+- **앞으로의 재시·재평가 예고 (반복 강조)**
+- **구체적인 미래 교재명·단원명·진도 계획 (반복 강조 — 위 [데이터 사용 범위] 참고)**"""
 
 
 def format_student_for_prompt(student: dict) -> str:
-    """학생 데이터를 Claude가 읽기 쉬운 텍스트로 변환."""
+    """학생 데이터를 Claude가 읽기 쉬운 텍스트로 변환.
+
+    ★ 진도계획표에서 온 **예정 데이터는 전달하지 않는다.**
+      build_completed_learning_context()로 완료 데이터만 추린 뒤 문자열로 만든다.
+      (프롬프트 규칙은 추가 방어선일 뿐, 1차 차단은 이 입력 필터가 담당한다)
+    """
+    ctx = build_completed_learning_context(student)
+
     lines = []
-    lines.append(f"[학생 정보]")
-    lines.append(f"학년/반: {student['code']} ({student['school_level']} {student['grade']}학년)")
-    lines.append(f"이름: {student['name']}")
+    lines.append(
+        "아래 자료는 학생이 **이미 완료한** 매쓰플랫 학습 및 평가 기록입니다.\n"
+        "이 자료에 없는 교재, 단원, 향후 계획을 추측하거나 추가하지 마세요."
+    )
+    lines.append(f"\n[학생 정보]")
+    lines.append(f"학년/반: {ctx['code']} ({ctx['school_level']} {ctx['grade']}학년)")
+    lines.append(f"이름: {ctx['name']}")
 
-    # 진도 (미래) — 아직 학습 전이므로 미래형으로 쓰도록 라벨에 강조
-    if student.get("progress"):
-        lines.append(
-            f"\n[앞으로 진행할 학습 계획 — 아직 학습 전, 반드시 미래형/예정형으로 표현할 것]"
-            f"\n(아래 단원·교재는 학생이 아직 학습하지 않은 미래 진도입니다.)"
-        )
-        for r in student["progress"]["roles"]:
-            교재 = r.get("교재") or "교재 미정"
-            lines.append(f"- {r['role']}: {교재}")
-            주차별 = {int(k): v for k, v in r.get("주차별", {}).items()}
-            if 주차별:
-                단원들 = list(dict.fromkeys(주차별.values()))
-                lines.append(f"  진도(예정): {' → '.join(단원들)}")
+    # ※ 진도계획표 기반 데이터(progress, test_prep_plan)는 의도적으로 제외한다.
+    #   향후 교재·단원·주차별 예정 진도는 가통문의 '수업 계획' 표에만 표시된다.
 
-    # 시험대비 플래그
-    tp_plan = student.get("test_prep_plan")
-    tp_done = student.get("test_prep_done")
-    if tp_plan and tp_done:
-        lines.append(f"\n[※※※ 시험대비 완료 + 예정 — 과거형과 미래형 혼합 사용 ※※※]")
-    elif tp_plan:
-        lines.append(f"\n[※※※ 시험대비 예정 — 미래형으로 '~할 계획입니다' 사용 ※※※]")
-    elif tp_done:
-        lines.append(f"\n[※※※ 시험대비 완료 — 과거형으로 '~했습니다' 사용 ※※※]")
+    # 완료된 시험대비만 전달 (test_prep_done). 예정 계획(test_prep_plan)은 전달 금지.
+    if ctx["test_prep_done"]:
+        lines.append(f"\n[완료된 시험대비 활동 — 이미 진행함, 과거형으로 언급]")
+        lines.append("- 매쓰플랫 기록에서 기출/내신 등 시험 대비 학습이 확인됨")
 
     # 재시 예정 학습지는 의도적으로 모델에 전달하지 않음.
     # 미래의 재시 예고가 자동으로 코멘트에 박히는 부작용을 방지하기 위함.
@@ -178,9 +225,9 @@ def format_student_for_prompt(student: dict) -> str:
 
     # 학습 분석 (난이도, 학습량, 강점/약점) — 모두 과거(이미 완료된 학습)
     # ※ 점수는 모델에게 전달하지 않음 — 정성 라벨로만 표현 유도
-    analytics = student.get("analytics") or {}
+    analytics = ctx["analytics"]
     if analytics.get("total_count"):
-        lines.append(f"\n[지난 기간 완료한 학습량 — 이미 끝난 활동, 반드시 과거형으로 표현]")
+        lines.append(f"\n[지난 기간 완료한 학습지 — 이미 끝난 활동, 반드시 과거형으로 표현]")
         lines.append(f"- 교재 외 학습지: {analytics['total_count']}건 ({analytics.get('total_problems', 0)}문항)")
 
         by_diff = analytics.get("by_difficulty") or {}
@@ -194,39 +241,90 @@ def format_student_for_prompt(student: dict) -> str:
                 )
 
         if analytics.get("strengths"):
-            lines.append(f"\n[잘한 단원 (지난 기간 학습 결과) — '우수한 성취' 같은 정성 표현으로 과거형 칭찬]")
+            lines.append(f"\n[실제 평가에서 확인된 강점 — '우수한 성취' 같은 정성 표현으로 과거형 칭찬]")
             for s in analytics["strengths"]:
                 lines.append(f"- {s['단원']}")
 
         if analytics.get("weaknesses"):
-            lines.append(f"\n[부족한 단원 (지난 기간 학습 결과) — 과거형으로 부드럽게 언급, 보완은 미래형]")
+            lines.append(f"\n[실제 평가에서 확인된 보완 영역 — 과거형으로 부드럽게 언급]")
             for w in analytics["weaknesses"]:
                 lines.append(f"- {w['단원']}")
 
     # 주간평가 (이미 본 평가 = 과거)
-    if student.get("weekly_evals"):
-        lines.append(f"\n[주간 평가 진행 단원 (이미 본 평가, 과거) — 점수는 가통문 표에 표기됨, 코멘트엔 점수 쓰지 말 것]")
-        for e in student["weekly_evals"]:
+    if ctx["weekly_evals"]:
+        lines.append(f"\n[지난 기간 실제 평가 결과 — 주간 평가 (이미 본 평가) — 점수는 가통문 표에 표기됨, 코멘트엔 점수 쓰지 말 것]")
+        for e in ctx["weekly_evals"]:
             재시 = f" (재시{e['재시차수']}차)" if e.get("재시차수", 0) > 0 else ""
             주차 = f"{e.get('주차', '?')}주차"
             lines.append(f"- {주차} {e['단원명']}{재시}")
 
     # 선행평가 (이미 본 평가 = 과거)
-    if student.get("unit_evals"):
-        lines.append(f"\n[선행 평가 진행 단원 (이미 본 평가, 과거) — 점수는 가통문 표에 표기됨, 코멘트엔 점수 쓰지 말 것]")
-        for e in student["unit_evals"]:
+    if ctx["unit_evals"]:
+        lines.append(f"\n[지난 기간 실제 평가 결과 — 선행·단원 평가 (이미 본 평가) — 점수는 가통문 표에 표기됨, 코멘트엔 점수 쓰지 말 것]")
+        for e in ctx["unit_evals"]:
             재시 = f" (재시{e['재시차수']}차)" if e.get("재시차수", 0) > 0 else ""
             lines.append(f"- {e['단원명']}{재시}")
 
-    # 재시 예정 학습지에서도 점수는 위 [재시 예정] 섹션에서 빼야 하므로 재구성 안내
     return "\n".join(lines)
+
+
+# 미래 진도 누출 탐지에서 무시할 일반 단어 (이것만으로는 경고하지 않음)
+_GENERIC_TERMS = {
+    "수학", "방정식", "함수", "도형", "연산", "기본", "심화", "응용", "개념",
+    "문제", "유형", "교재", "프린트", "복습", "선행", "본행", "진도", "단원",
+    "중학교", "고등학교", "초등학교", "공통수학", "미적분", "확률과통계",
+}
+_MIN_LEAK_LEN = 4       # 이보다 짧은 토큰은 오탐이 많아 제외
+
+
+def _leak_candidates(record: dict) -> set[str]:
+    """진도계획표(미래)에서만 등장하는 고유 문자열 후보 수집."""
+    prog = record.get("progress") or {}
+    future: set[str] = set()
+    for role in prog.get("roles") or []:
+        if role.get("교재"):
+            future.add(str(role["교재"]).strip())
+        for v in (role.get("주차별") or {}).values():
+            if v:
+                future.add(str(v).strip())
+
+    # 완료 학습에 등장하는 문자열 (여기에도 있으면 미래 전용이 아니므로 제외)
+    ctx = build_completed_learning_context(record)
+    done: set[str] = set()
+    for e in list(ctx["weekly_evals"]) + list(ctx["unit_evals"]):
+        done.add(str(e.get("단원명", "")).strip())
+    for key in ("strengths", "weaknesses"):
+        for x in (ctx["analytics"] or {}).get(key, []) or []:
+            done.add(str(x.get("단원", "")).strip())
+    done_blob = " ".join(done)
+
+    out = set()
+    for cand in future:
+        c = cand.strip()
+        if len(c) < _MIN_LEAK_LEN or c in _GENERIC_TERMS:
+            continue
+        if c in done_blob:          # 완료 기록에도 있으면 정상일 수 있음
+            continue
+        out.add(c)
+    return out
+
+
+def find_future_progress_leaks(record: dict, comment: str) -> list[str]:
+    """코멘트에 진도계획표(미래) 고유 문자열이 그대로 들어갔는지 탐지.
+
+    ★ 경고 용도. 오탐 가능성이 있으므로 자동 삭제하지 않는다.
+    """
+    if not comment:
+        return []
+    return sorted(c for c in _leak_candidates(record) if c in comment)
 
 
 def generate_comment(client: Anthropic, student: dict, month: int | None = None) -> str:
     """한 학생의 코멘트 생성.
 
-    모델이 프롬프트 규칙을 어기고 제목 줄을 붙이는 경우가 있으므로,
-    저장 직전에 sanitize_ai_comment()로 한 번 더 걸러낸다.
+    ★ 입력은 build_completed_learning_context()로 걸러진 **완료 학습 데이터만** 사용한다.
+      모델이 프롬프트 규칙을 어기고 제목 줄을 붙이는 경우가 있으므로,
+      저장 직전에 sanitize_ai_comment()로 한 번 더 걸러낸다.
     """
     user_msg = format_student_for_prompt(student)
 
@@ -280,22 +378,37 @@ def main():
     generated = 0
     skipped = 0
 
-    for i, student in enumerate(data["students"], 1):
-        # 데이터 없는 학생 skip
-        if not (student.get("weekly_evals") or student.get("unit_evals") or student.get("progress")):
-            continue
+    no_data = 0
+    leaked = []
 
-        if student.get("ai_comment") and not force:
+    for i, student in enumerate(data["students"], 1):
+        if not needs_comment_regeneration(student, force):
             skipped += 1
             continue
 
         label = f"[{i}/{len(data['students'])}] {student['code']} {student['name']}"
+
+        # 완료된 학습·평가가 없으면 AI를 부르지 않고 안전한 기본 코멘트 사용.
+        # (미래 진도를 근거로 학습 성취를 지어내지 않기 위함)
+        if not has_completed_learning(student):
+            student["ai_comment"] = NO_DATA_COMMENT
+            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
+            no_data += 1
+            print(f"  완료 학습 없음 → 기본 코멘트: {label}", flush=True)
+            continue
+
         print(f"  생성 중: {label}", flush=True)
 
         try:
-            comment, usage = generate_comment(client, student)
+            comment, usage = generate_comment(client, student, month)
             student["ai_comment"] = comment
+            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
             generated += 1
+
+            hits = find_future_progress_leaks(student, comment)
+            if hits:
+                leaked.append((student.get("name", "?"), hits))
+                print(f"    ⚠️ 미래 진도 표현 의심: {hits}")
 
             total_input += getattr(usage, "input_tokens", 0)
             total_output += getattr(usage, "output_tokens", 0)
@@ -324,7 +437,12 @@ def main():
     total_cost = cost_input + cost_output + cost_cache_create + cost_cache_read
 
     print(f"\n✅ 완료")
-    print(f"   생성: {generated}명 / 스킵(이미 있음): {skipped}명")
+    print(f"   생성: {generated}명 / 스킵(정책 버전 일치): {skipped}명 / "
+          f"완료 학습 없어 기본 코멘트: {no_data}명")
+    if leaked:
+        print(f"   ⚠️ 미래 진도 표현 의심 {len(leaked)}명 (자동 삭제 안 함, 확인 필요):")
+        for nm, hits in leaked:
+            print(f"     · {nm}: {hits}")
     print(f"   토큰: input={total_input:,} / output={total_output:,} / "
           f"cache_read={total_cache_read:,} / cache_create={total_cache_create:,}")
     print(f"   예상 비용: ${total_cost:.4f} (약 {total_cost*1350:.0f}원)")

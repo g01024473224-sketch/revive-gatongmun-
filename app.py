@@ -559,7 +559,14 @@ if "merge_records" in st.session_state:
                 else:
                     status.info("🤖 AI 코멘트 생성 중... (1~2분 소요)")
                     from anthropic import Anthropic
-                    from generate_comments import generate_comment
+                    from generate_comments import (
+                        generate_comment,
+                        needs_comment_regeneration,
+                        has_completed_learning,
+                        find_future_progress_leaks,
+                        AI_COMMENT_POLICY_VERSION,
+                        NO_DATA_COMMENT,
+                    )
                     client = Anthropic()
 
                     from comment_sanitizer import sanitize_student_comment
@@ -576,21 +583,31 @@ if "merge_records" in st.session_state:
                     for nm in cleaned_names:
                         st.caption(f"AI 코멘트 제목 형식 정제: {nm}")
 
-                    generated, skipped = 0, 0
+                    generated, skipped, no_data = 0, 0, 0
+                    leaked = []
                     n_total = len(data["students"])
 
                     for i, student in enumerate(data["students"]):
-                        if not (student.get("weekly_evals")
-                                or student.get("unit_evals")
-                                or student.get("progress")):
-                            continue
-                        if student.get("ai_comment") and not force_regen:
+                        # 정책 버전이 다르면 캐시 무효 → 재생성
+                        if not needs_comment_regeneration(student, force_regen):
                             skipped += 1
                             continue
+
+                        # 완료된 학습·평가가 없으면 AI 호출 없이 안전한 기본 코멘트
+                        if not has_completed_learning(student):
+                            student["ai_comment"] = NO_DATA_COMMENT
+                            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
+                            no_data += 1
+                            continue
+
                         try:
                             comment, _ = generate_comment(client, student, month_v)
                             student["ai_comment"] = comment
+                            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
                             generated += 1
+                            hits = find_future_progress_leaks(student, comment)
+                            if hits:
+                                leaked.append((student.get("name", "?"), hits))
                         except Exception as e:
                             st.warning(f"코멘트 실패: {student.get('name')} - {e}")
                         progress_bar.progress(
@@ -604,8 +621,20 @@ if "merge_records" in st.session_state:
                     with merged_json.open("w", encoding="utf-8") as f:
                         json.dump(data, f, ensure_ascii=False, indent=2)
                     status.success(
-                        f"✅ AI 코멘트 완료 — 생성 {generated}명 / 재사용 {skipped}명"
+                        f"✅ AI 코멘트 완료 — 생성 {generated}명 / 재사용 {skipped}명 / "
+                        f"평가 자료 부족 {no_data}명"
                     )
+                    if leaked:
+                        with st.expander(
+                            f"⚠️ 코멘트에 향후 진도 표현이 의심되는 학생 ({len(leaked)}명)"
+                        ):
+                            st.caption(
+                                "아래 학생의 코멘트에 진도계획표의 교재·단원 표현이 "
+                                "그대로 들어갔을 수 있습니다. 자동 삭제하지 않았으니 "
+                                "가통문에서 직접 확인해주세요."
+                            )
+                            for nm, hits in leaked:
+                                st.write(f"- **{nm}**: {', '.join(hits)}")
             progress_bar.progress(0.85)
 
             # === 가통문 렌더링 ===

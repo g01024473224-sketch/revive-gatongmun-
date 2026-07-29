@@ -1,18 +1,21 @@
 """AI 코멘트 프롬프트 규칙 테스트 (실 API 호출 없음).
 
-가통문은 **해당 월이 시작되기 전**에 전달되므로 입력 데이터에 두 시간대가 섞인다.
-  · 지난 기간 학습·평가 결과 → 과거형
-  · 앞으로 진행할 진도계획   → 미래형/예정형
-이 구분이 프롬프트와 입력 데이터 라벨에 실제로 반영돼 있는지 검사한다.
+정책: AI 코멘트는 **학생이 실제로 완료한 학습·평가만** 근거로 작성한다.
+진도계획표에서 온 예정 데이터(교재·단원·주차별 진도·시험대비 계획)는
+AI 입력에 전달하지 않고 가통문의 '수업 계획' 표에만 표시한다.
 """
-import re
-
 import pytest
 
 import generate_comments as G
 
-PAST_SECTIONS = ("지난 기간 완료한 학습량", "지난 기간 난이도별 학습 분포",
-                 "잘한 단원", "부족한 단원", "주간 평가 진행 단원", "선행 평가 진행 단원")
+COMPLETED_SECTIONS = (
+    "지난 기간 완료한 학습지",
+    "지난 기간 난이도별 학습 분포",
+    "실제 평가에서 확인된 강점",
+    "실제 평가에서 확인된 보완 영역",
+    "지난 기간 실제 평가 결과 — 주간 평가",
+    "지난 기간 실제 평가 결과 — 선행·단원 평가",
+)
 
 
 def _student(*, progress=True, tp_plan=False, tp_done=False, evals=True):
@@ -47,158 +50,136 @@ def _student(*, progress=True, tp_plan=False, tp_done=False, evals=True):
     return s
 
 
-# ===================== 1. 지난 학습·평가 = 과거형 =====================
+# ===================== 완료 학습 데이터는 과거형으로 전달 =====================
 
-def test_1_past_sections_labeled_as_past():
+def test_completed_sections_present_and_marked_past():
     p = G.format_student_for_prompt(_student())
-    assert "[지난 기간 완료한 학습량" in p
+    for sec in COMPLETED_SECTIONS:
+        assert sec in p, f"완료 데이터 섹션 누락: {sec}"
     assert "이미 끝난 활동, 반드시 과거형으로 표현" in p
-    assert "지난 기간 난이도별 학습 분포 — 과거형" in p
-    assert "과거형 칭찬" in p                       # 강점
-    assert "과거형으로 부드럽게 언급" in p           # 약점
+    assert "이미 본 평가" in p
 
 
-def test_1b_evaluation_sections_marked_past():
+def test_prompt_declares_data_source_up_front():
+    """프롬프트 첫머리에 '이미 완료한 기록'임을 명시한다."""
     p = G.format_student_for_prompt(_student())
-    assert "주간 평가 진행 단원 (이미 본 평가, 과거)" in p
-    assert "선행 평가 진행 단원 (이미 본 평가, 과거)" in p
+    assert p.startswith("아래 자료는 학생이 **이미 완료한** 매쓰플랫 학습 및 평가 기록입니다.")
+    assert "이 자료에 없는 교재, 단원, 향후 계획을 추측하거나 추가하지 마세요." in p
 
 
-def test_1c_system_prompt_declares_past_rule():
+def test_system_prompt_declares_past_tense_rule():
     sp = G.SYSTEM_PROMPT
-    assert "시제(時制) 구분" in sp
-    assert "이미 끝난 과거 학습입니다" in sp
-    assert "반드시 과거형" in sp
+    assert "[★ 시제 규칙 ★]" in sp
+    assert "전부 이미 끝난 과거 학습" in sp
+    assert "반드시 과거형으로 서술하세요" in sp
 
 
-# ===================== 2. 진도계획 = 미래형/예정형 =====================
+# ===================== 미래 진도는 전달·작성 금지 =====================
 
-def test_2_progress_section_labeled_as_future():
+def test_no_future_section_in_prompt():
     p = G.format_student_for_prompt(_student())
-    assert "[앞으로 진행할 학습 계획" in p
-    assert "아직 학습 전, 반드시 미래형/예정형으로 표현할 것" in p
-    assert "아직 학습하지 않은 미래 진도입니다" in p
-    assert "진도(예정):" in p
-    # 과거를 암시하는 옛 라벨이 남아 있으면 안 됨
-    assert "[이번 달 진도 계획]" not in p
+    assert "앞으로 진행할 학습 계획" not in p
+    assert "진도(예정)" not in p
 
 
-def test_2b_system_prompt_forbids_past_tense_for_plan():
+def test_system_prompt_declares_data_scope_rule():
     sp = G.SYSTEM_PROMPT
-    assert "아직 시작하지 않은 미래 학습입니다" in sp
-    assert "반드시 미래형/예정형" in sp
-    for banned in ("~를 학습했습니다", "~를 다뤘습니다", "~를 마쳤습니다", "~를 진행했습니다"):
-        assert banned in sp, f"금지 예시 누락: {banned}"
-    assert "절대 금지" in sp
+    assert "[★★★ 데이터 사용 범위 — 가장 중요한 규칙 ★★★]" in sp
+    assert "실제로 완료한 학습과 평가만을" in sp
+    assert "앞으로 배울 교재, 다음 달 진도, 본행·선행 계획, 예정 단원, 향후 시험대비 계획은" in sp
+    assert "입력 데이터에 향후 진도 정보가 포함되어 있더라도 이를 언급하거나 추측하지 않습니다." in sp
 
 
-def test_2c_progress_units_only_appear_under_future_section():
-    """진도 단원명이 과거 섹션 아래에 등장하면 안 된다."""
-    p = G.format_student_for_prompt(_student())
-    future_idx = p.index("[앞으로 진행할 학습 계획")
-    for unit in ("이차함수", "다항식", "쎈 3-2", "개념원리 공통수학1"):
-        assert unit in p
-        for occ in [m.start() for m in re.finditer(re.escape(unit), p)]:
-            # 진도 단원은 미래 섹션 이후에만 등장해야 한다
-            assert occ > future_idx, f"'{unit}'이 과거 섹션에 노출됨"
+def test_system_prompt_no_longer_asks_for_future_plan():
+    """향후 진도를 미래형으로 쓰라는 옛 지시가 남아 있으면 안 된다."""
+    sp = G.SYSTEM_PROMPT
+    assert "미래형/예정형" not in sp
+    assert "다음으로는 ○○ 단원을 다룰 예정이며" not in sp
+    assert "[시험대비 예정]" not in sp
 
 
-# ===================== 3~5. 시험대비 시제 분기 =====================
+def test_generic_closing_allowed():
+    sp = G.SYSTEM_PROMPT
+    assert "부족한 부분을 차근차근 보완하며 안정적인 성취를 이어갈 수 있도록 지도하겠습니다" in sp
+    assert "일반적인 지도 방향" in sp
 
-def test_3_test_prep_done_is_past():
+
+# ===================== 시험대비: 완료만 전달 =====================
+
+def test_test_prep_done_included_as_past():
     p = G.format_student_for_prompt(_student(tp_done=True))
-    assert "시험대비 완료" in p and "과거형으로 '~했습니다' 사용" in p
-    assert "시험대비 예정" not in p
+    assert "[완료된 시험대비 활동" in p
+    assert "과거형으로 언급" in p
 
 
-def test_4_test_prep_plan_is_future():
+def test_test_prep_plan_excluded():
     p = G.format_student_for_prompt(_student(tp_plan=True))
-    assert "시험대비 예정" in p and "미래형으로 '~할 계획입니다' 사용" in p
-    assert "시험대비 완료 —" not in p
+    assert "시험대비" not in p, "예정 시험대비가 프롬프트에 노출됨"
 
 
-def test_5_both_flags_request_mixed_tense():
+def test_both_flags_only_done_is_sent():
     p = G.format_student_for_prompt(_student(tp_plan=True, tp_done=True))
-    assert "시험대비 완료 + 예정" in p
-    assert "과거형과 미래형 혼합 사용" in p
+    assert "[완료된 시험대비 활동" in p
+    assert "예정" not in p
 
 
-def test_5b_no_flag_emits_no_test_prep_marker():
+def test_no_flag_emits_no_test_prep_marker():
     p = G.format_student_for_prompt(_student())
     assert "시험대비" not in p
 
 
-def test_5c_system_prompt_has_three_test_prep_branches():
+def test_system_prompt_has_only_completed_test_prep_branch():
     sp = G.SYSTEM_PROMPT
-    assert "[시험대비 예정]" in sp and "**미래형**으로 작성" in sp
-    assert "[시험대비 완료]" in sp and "**과거형**으로 작성" in sp
-    assert "두 플래그 모두 있으면" in sp
+    assert "[완료된 시험대비 활동]" in sp
+    assert "앞으로의 시험 계획은 쓰지 않습니다" in sp
 
 
-# ===================== 6. 과거형/미래형 혼동 방지 지시 =====================
+# ===================== 점수 비공개 유지 =====================
 
-def test_6_prompt_separates_completed_and_planned_writing():
-    sp = G.SYSTEM_PROMPT
-    assert "지난 기간 학습 분량 언급" in sp and "**과거형**" in sp
-    assert "앞으로 진행할 학습 계획" in sp
-    assert "절대 \"○○ 단원을 학습했습니다\"처럼 쓰지 말 것" in sp
-    assert "어느 섹션에서 온 정보인지 확인하고 시제를 맞추세요" in sp
-
-
-def test_6b_past_and_future_labels_are_distinct_in_input():
-    """입력 데이터에서 과거 섹션과 미래 섹션 라벨이 뚜렷이 구분된다."""
+def test_scores_never_sent_to_model():
     p = G.format_student_for_prompt(_student())
-    assert p.count("앞으로 진행할 학습 계획") == 1
-    for sec in PAST_SECTIONS:
-        assert sec in p, f"과거 섹션 누락: {sec}"
-
-
-# ===================== 7. 점수 비공개 유지 =====================
-
-def test_7_scores_never_sent_to_model():
-    p = G.format_student_for_prompt(_student())
-    for score in ("87", "63", "75"):     # 평가 점수 / 전국평균
+    for score in ("87", "63", "75"):
         assert score not in p, f"점수 {score}가 프롬프트에 노출됨"
 
 
-def test_7b_score_privacy_rules_still_in_system_prompt():
+def test_score_privacy_rules_still_in_system_prompt():
     sp = G.SYSTEM_PROMPT
     assert "점수 비공개 규칙" in sp
     assert "학생의 학습지 점수(숫자)를 코멘트에 절대 명시하지 마세요" in sp
 
 
-# ===================== 8. 미래 재시 예고 금지 유지 =====================
+# ===================== 미래 재시 예고 금지 유지 =====================
 
-def test_8_pending_retests_not_sent_to_model():
+def test_pending_retests_not_sent_to_model():
     p = G.format_student_for_prompt(_student())
     assert "재시 예정" not in p
     assert "최종재시차수" not in p
 
 
-def test_8b_retest_ban_still_in_system_prompt():
+def test_retest_ban_still_in_system_prompt():
     sp = G.SYSTEM_PROMPT
     assert "재시 예고 금지 규칙" in sp
     assert "앞으로의 재시·보충시험을 예고하는 문구를 절대 작성하지 마세요" in sp
 
 
-# ===================== 9. 제목/Markdown 제거 기능 유지 =====================
+# ===================== 제목/Markdown 제거 기능 유지 =====================
 
-def test_9_title_ban_rules_coexist_with_tense_rules():
+def test_title_ban_rules_coexist_with_data_scope_rules():
     sp = G.SYSTEM_PROMPT
     assert "출력 형식" in sp
     assert "Markdown 헤더" in sp
-    assert "시제(時制) 구분" in sp          # 두 규칙이 함께 살아 있어야 함
+    assert "데이터 사용 범위" in sp
 
 
-def test_9b_sanitizer_still_strips_titles():
+def test_sanitizer_still_strips_titles():
     from comment_sanitizer import sanitize_ai_comment
-    body = "지난 기간 학습지 120문항을 풀었습니다. 다음으로는 이차함수를 다룰 예정입니다."
+    body = "지난 기간 학습지 120문항을 풀었습니다. 삼각비 단원에서 우수한 성취를 보였습니다."
     assert sanitize_ai_comment(f"# 4월 학습 코멘트(홍길동)\n\n{body}", "홍길동", 4) == body
 
 
 # ===================== 진도 없는 학생 =====================
 
-def test_no_progress_student_has_no_future_section():
+def test_student_without_progress_still_gets_completed_sections():
     p = G.format_student_for_prompt(_student(progress=False))
     assert "앞으로 진행할 학습 계획" not in p
-    assert "[지난 기간 완료한 학습량" in p
+    assert "[지난 기간 완료한 학습지" in p
