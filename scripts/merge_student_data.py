@@ -29,12 +29,49 @@ DIFFICULTY_LABELS = {
     5: "고난도",
 }
 
+# 학교급 → 짧은 표기 (진단 목록 표시용: "중학교 2학년" → "중2")
+LEVEL_SHORT = {"초등학교": "초", "중학교": "중", "고등학교": "고"}
+
+# 이름 정규화 시 제거할 제로폭 문자 (Excel 복사·붙여넣기에서 섞여 들어옴)
+_ZERO_WIDTH_CHARS = dict.fromkeys(map(ord, "​‌‍﻿"), None)
+
+
+def normalize_student_name(name: str | None) -> str:
+    """이름 **비교 전용** 정규화 — 모든 공백과 제로폭 문자를 제거한다.
+
+    "김민수" / " 김민수 " / "김 민수" / "김　민수"(전각) 를 모두 같은 값으로 만든다.
+    ※ 화면 표시와 가통문 출력에는 항상 **원본 이름**을 사용하고, 이 값은 매칭에만 쓴다.
+    """
+    if not name:
+        return ""
+    # str.split()은 전각 공백(　) 포함 모든 whitespace를 기준으로 분리한다.
+    return "".join(str(name).translate(_ZERO_WIDTH_CHARS).split())
+
+
+def student_key(level: str, grade, name: str) -> tuple[str, str, str]:
+    """학생 동일성 판정 키 — (정규화 이름, 학교급, 학년).
+
+    이름만으로 비교하면 동명이인이 오매칭되므로 학년까지 함께 본다.
+    """
+    return (normalize_student_name(name), str(level), str(grade))
+
+
+def record_student_key(record: dict) -> tuple[str, str, str]:
+    """가통문 레코드에서 student_key 추출."""
+    return student_key(record["school_level"], record["grade"], record["name"])
+
+
 # ---------- 반 진도 강제 적용 (CLASS_PROGRESS_OVERRIDES) ----------
 # 아래 학생들은 진도계획표의 "지정 반 블록"(학생코드 == 반코드) 진도를 **항상** 사용한다.
 # - 개인 진도 블록이 따로 있어도 반 블록이 우선이다.
 # - 진도의 원천은 "반코드(중3S2) 블록"이며, 특정 대표 학생 이름(예: 박관우)에 의존하지 않는다.
 #   (진도계획표에서 code == 반코드 인 블록을 찾아 사용 → 대표 학생이 바뀌어도 동작)
 # - 반 블록이 진도계획표에 없으면 다른 학생 진도를 대신 넣지 않고 경고만 남긴다.
+#
+# ★ 이 매핑은 **재원 여부를 결정하지 않는다.**
+#   현재 진도계획표에 학생 블록이 없으면 이 매핑에 이름이 있어도 가통문을 만들지 않는다.
+#   (적용 순서: ① 진도계획표로 재원 확인 → ② 재원생에게만 반 매핑 적용 → ③ 반 진도 사용)
+#   퇴원생 이름이 이 dict에 남아 있어도 매달 되살아나지 않도록 하기 위함이다.
 #
 # 반 인원/반명이 바뀌면 이 매핑만 수정하면 된다. (이름 → 반코드)
 CLASS_PROGRESS_OVERRIDES = {
@@ -237,8 +274,33 @@ def compute_student_analytics(activities: list[dict]) -> dict:
     }
 
 
+def build_mathflat_index(mathflat_by_key: dict) -> dict:
+    """매쓰플랫 학생을 **정규화 이름** 기준으로 색인한다.
+
+    원본 키는 (school_level, grade, name) 이지만 매쓰플랫 Excel의 이름에는
+    앞뒤·중간 공백이 섞여 들어오는 경우가 있어 원문 그대로 비교하면
+    진도계획표 학생과 매칭되지 않는다.
+
+    반환: {
+      "by_key":  {(norm_name, level, grade): (원본키, evals)},
+      "by_name": {norm_name: [(원본키, evals), ...]},
+    }
+    """
+    by_key: dict = {}
+    by_name: dict = defaultdict(list)
+    for orig_key, evals in mathflat_by_key.items():
+        level, grade, name = orig_key
+        by_key.setdefault(student_key(level, grade, name), (orig_key, evals))
+        by_name[normalize_student_name(name)].append((orig_key, evals))
+    return {"by_key": by_key, "by_name": dict(by_name)}
+
+
+def _empty_evals() -> dict:
+    return {"weekly_evals": [], "unit_evals": [], "all_activities": []}
+
+
 def _find_mathflat_evals(
-    mathflat_by_key: dict,
+    mathflat_index: dict,
     level: str,
     grade,
     name: str,
@@ -246,28 +308,44 @@ def _find_mathflat_evals(
     """
     진도계획표 학생(level, grade, name)에 해당하는 매쓰플랫 평가 데이터를 찾는다.
 
+    매칭 순서:
+      1) (정규화 이름, 학교급, 학년) 완전 일치
+      2) 정규화 이름이 매쓰플랫 전체에서 **유일**하면 학년이 달라도 연결 (개발 경고)
+      3) 동명이인이 여러 명이면 오매칭 방지를 위해 연결하지 않고 경고만 남김
+
     반환: (evals_dict, eval_level, eval_grade, dev_warning)
       - evals_dict: weekly_evals / unit_evals / all_activities 를 담은 dict (없으면 빈 dict)
       - eval_level/eval_grade: 전국평균 키 매칭에 쓸 매쓰플랫 기준 학교급/학년
       - dev_warning: 학년 불일치 등 개발 확인용 메시지 (학부모 출력 X) 또는 None
     """
-    key = (level, str(grade), name)
-    if key in mathflat_by_key:
-        return mathflat_by_key[key], level, str(grade), None
+    hit = mathflat_index["by_key"].get(student_key(level, grade, name))
+    if hit is not None:
+        (lv, gr, _), evals = hit
+        return evals, lv, str(gr), None
+
+    same_name = mathflat_index["by_name"].get(normalize_student_name(name), [])
 
     # 학년이 달라도 동명이 1명뿐이면 같은 학생으로 보고 평가 연결 (개발 경고만)
-    same_name = [(k, v) for k, v in mathflat_by_key.items() if k[2] == name]
     if len(same_name) == 1:
         (lv, gr, _), evals = same_name[0]
         warn = (
             f"매쓰플랫 학년({lv} {gr})과 진도계획표 학년({level} {grade}) 불일치 "
             f"— 진도계획표 기준으로 생성, 평가는 동명 학생 데이터 연결."
         )
-        return evals, lv, gr, warn
+        return evals, lv, str(gr), warn
 
-    # 평가 데이터 없음 (진도만 있는 학생 → 레이아웃 B) 또는 동명 다수로 모호
-    empty = {"weekly_evals": [], "unit_evals": [], "all_activities": []}
-    return empty, level, str(grade), None
+    # 동명이인 다수 → 어느 쪽인지 확정 불가. 임의 연결하면 남의 점수가 나가므로 보류.
+    if len(same_name) > 1:
+        others = ", ".join(f"{k[0]} {k[1]}" for k, _ in same_name)
+        warn = (
+            f"🚨 매쓰플랫에 동명이인 {len(same_name)}명({others})이 있는데 "
+            f"진도계획표 학년({level} {grade})과 일치하는 학생이 없음 "
+            f"— 오매칭 방지를 위해 평가를 연결하지 않음(레이아웃 B). 운영자 확인 필요."
+        )
+        return _empty_evals(), level, str(grade), warn
+
+    # 평가 데이터 없음 (진도만 있는 학생 → 레이아웃 B)
+    return _empty_evals(), level, str(grade), None
 
 
 def _build_record(
@@ -340,6 +418,116 @@ def _build_record(
     }
 
 
+def iter_progress_roster(progress_data: dict):
+    """진도계획표에서 **재원생으로 인정되는** 학생 블록만 순회한다.
+
+    학생코드에서 학교급/학년을 뽑을 수 없는 블록(파싱 실패·머리글 등)은 건너뛰고,
+    정규화 이름 기준으로 중복(과거 학년 블록)을 1차 제거한다.
+
+    yield: (block, level, grade, norm_name)
+    """
+    seen: set[str] = set()
+    for p in progress_data.get("students", []):
+        name = p.get("name")
+        lg = grade_to_level_grade(p.get("code", ""))
+        if not name or not lg:
+            continue
+        norm = normalize_student_name(name)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        yield p, lg[0], lg[1], norm
+
+
+def progress_roster_names(progress_data: dict) -> set[str]:
+    """현재 진도계획표에 존재하는 학생의 **정규화 이름** 집합 = 현재 재원생 명단."""
+    return {norm for _, _, _, norm in iter_progress_roster(progress_data)}
+
+
+def progress_roster_keys(progress_data: dict) -> set[tuple[str, str, str]]:
+    """현재 재원생의 student_key 집합 — 생성 직전 방어적 필터링에 사용."""
+    return {
+        student_key(level, grade, block["name"])
+        for block, level, grade, _ in iter_progress_roster(progress_data)
+    }
+
+
+def active_student_keys(records: list[dict]) -> set[tuple[str, str, str]]:
+    """레코드 목록에서 student_key 집합 추출."""
+    return {record_student_key(r) for r in records}
+
+
+def filter_records_to_roster(
+    records: list[dict],
+    roster_names: set[str],
+) -> tuple[list[dict], list[dict]]:
+    """레코드를 현재 재원생 명단 기준으로 걸러낸다.
+
+    UI 세션에 남아 있던 과거 레코드가 최종 생성에 섞이는 것을 막기 위한
+    **2차 방어선**이다. 반환: (통과한 레코드, 제외된 레코드)
+    """
+    kept, dropped = [], []
+    for r in records:
+        target = kept if normalize_student_name(r.get("name")) in roster_names else dropped
+        target.append(r)
+    return kept, dropped
+
+
+def find_excluded_students(
+    all_mathflat: dict,
+    progress_data: dict,
+) -> list[dict]:
+    """매쓰플랫에는 있으나 현재 진도계획표에 없는 학생 목록(진단 전용).
+
+    build_student_records()의 반환 형식을 바꾸면 호출부가 연쇄로 깨지므로
+    제외 학생은 이 별도 함수로 조회한다. 생성 대상에는 절대 포함되지 않는다.
+
+    반환 원소: {
+      "name", "grade"(예: "중2"), "school_level", "grade_num",
+      "reason", "has_mathflat_data", "has_progress",
+      "mathflat_evaluation_count",
+    }
+    """
+    roster = progress_roster_names(progress_data)
+    override_names = {normalize_student_name(n) for n in CLASS_PROGRESS_OVERRIDES}
+
+    excluded: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for (level, grade, name), evals in all_mathflat.get("by_grade_name", {}).items():
+        norm = normalize_student_name(name)
+        if norm in roster:
+            continue
+        key = student_key(level, grade, name)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        reason = "현재 진도계획표에 없음"
+        if norm in override_names:
+            reason = "현재 진도계획표에 없음 (반 강제 매핑에는 있으나 재원 확인 불가)"
+
+        excluded.append({
+            "name": name,
+            "grade": f"{LEVEL_SHORT.get(level, '?')}{grade}",
+            "school_level": level,
+            "grade_num": str(grade),
+            "reason": reason,
+            "has_mathflat_data": True,
+            "has_progress": False,
+            "mathflat_evaluation_count": (
+                len(evals.get("weekly_evals", [])) + len(evals.get("unit_evals", []))
+            ),
+        })
+
+    level_order = {"초등학교": 0, "중학교": 1, "고등학교": 2}
+    excluded.sort(key=lambda e: (
+        level_order.get(e["school_level"], 9),
+        int(e["grade_num"]) if str(e["grade_num"]).isdigit() else 9,
+        e["name"],
+    ))
+    return excluded
+
+
 def build_student_records(
     all_mathflat: dict,
     progress_data: dict,
@@ -356,11 +544,14 @@ def build_student_records(
     ★ 반 진도 강제 적용(CLASS_PROGRESS_OVERRIDES):
       - 지정 학생은 진도계획표의 반코드(예: 중3S2) 블록 진도를 항상 사용.
       - 반 블록이 없으면 다른 학생 진도를 대입하지 않고 경고만 남긴다.
-    """
-    import re  # local import for regex usage
-    globals()["re"] = re  # compute_student_analytics에서도 쓰기 위함
+      - ★ 단, 이 매핑은 재원 여부를 바꾸지 않는다. 진도계획표에 학생 블록이 없으면
+        매핑에 이름이 있어도 생성하지 않는다(퇴원생 부활 방지).
 
+    ★ 이름 비교는 normalize_student_name()으로 공백을 제거한 뒤 수행하므로
+      "김 민수" / " 김민수 " 같은 표기 차이로 재원생이 잘못 제외되지 않는다.
+    """
     mathflat_by_key = all_mathflat["by_grade_name"]
+    mathflat_index = build_mathflat_index(mathflat_by_key)
     avg_table = compute_national_averages(all_mathflat["raw"])
     progress_students = progress_data.get("students", [])
 
@@ -377,20 +568,18 @@ def build_student_records(
 
     # 진도 비움 처리된 강제 적용 학생(반 블록 부재) — 운영자 경고용
     overrides_blanked: list[str] = []        # roster엔 있으나 진도 비움
-    overrides_not_added: list[str] = []      # 개인 블록도 없어 force-add 못 함
 
-    # ===== 1) 진도계획표 학생 = canonical roster =====
-    for p in progress_students:
-        name = p.get("name")
-        lg = grade_to_level_grade(p.get("code", ""))
-        if not name or not lg:
-            continue
-        if name in roster_names:
-            continue  # 동명 중복 방지 (parse_progress가 이미 1차 dedup)
+    # 반 매핑 조회도 정규화 이름 기준 (매핑 dict 표기 흔들림 방어)
+    overrides_by_norm = {
+        normalize_student_name(nm): cls
+        for nm, cls in CLASS_PROGRESS_OVERRIDES.items()
+    }
 
-        level, grade = lg
+    # ===== 1) 진도계획표 학생 = canonical roster (유일한 재원 판정 기준) =====
+    for p, level, grade, norm_name in iter_progress_roster(progress_data):
+        name = p["name"]
         dev_warnings: list[str] = []
-        override_cls = CLASS_PROGRESS_OVERRIDES.get(name)
+        override_cls = overrides_by_norm.get(norm_name)
 
         if override_cls:
             block = class_blocks.get(override_cls)
@@ -417,7 +606,7 @@ def build_student_records(
             code = p["code"]
 
         evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
-            mathflat_by_key, level, grade, name
+            mathflat_index, level, grade, name
         )
         if ev_warn:
             dev_warnings.append(ev_warn)
@@ -428,40 +617,22 @@ def build_student_records(
             evals=evals, eval_level=ev_level, eval_grade=ev_grade,
             avg_table=avg_table, dev_warnings=dev_warnings,
         ))
-        roster_names.add(name)
+        roster_names.add(norm_name)
 
-    # ===== 2) 강제 적용 학생 force-add (★ 반 블록이 실제로 존재할 때만) =====
-    # 개인 블록조차 없는 강제 대상은, 중3S2 반 블록이 진도계획표에 있을 때만 roster에 추가.
-    # 반 블록이 없으면 매쓰플랫/과거 데이터만으로 절대 부활시키지 않는다.
-    for name, cls in CLASS_PROGRESS_OVERRIDES.items():
-        if name in roster_names:
-            continue
-        block = class_blocks.get(cls)
-        if block is None:
-            # 반 블록 없음 → 강제 추가하지 않음 (잘못된 진도/부활 방지)
-            overrides_not_added.append(name)
-            continue
-        lg = grade_to_level_grade(cls)
-        if not lg:
-            continue
-        level, grade = lg
-        evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
-            mathflat_by_key, level, grade, name
-        )
-        dev_warnings = [ev_warn] if ev_warn else []
-        records.append(_build_record(
-            code=cls, name=name, level=level, grade=grade,
-            progress=block, progress_source=cls,
-            evals=evals, eval_level=ev_level, eval_grade=ev_grade,
-            avg_table=avg_table, dev_warnings=dev_warnings,
-        ))
-        roster_names.add(name)
+    # ===== 2) 반 매핑에만 있고 진도계획표에는 없는 학생 → 생성하지 않음 =====
+    # 예전에는 반 블록이 존재하면 매핑 속 4명을 강제로 roster에 추가(force-add)했으나,
+    # 그 경로로 퇴원생이 매달 되살아났다. 반 매핑은 '진도 출처'만 결정하고
+    # '재원 여부'는 오직 진도계획표가 결정한다.
+    overrides_not_enrolled = [
+        nm for nm, norm in ((nm, normalize_student_name(nm)) for nm in CLASS_PROGRESS_OVERRIDES)
+        if norm not in roster_names
+    ]
 
     # ===== 개발/운영자 로그 (학부모 출력 X — stderr → 실행 콘솔에 표시) =====
     excluded = [
         f"{lv} {gr} {nm}"
         for (lv, gr, nm) in mathflat_by_key.keys()
-        if nm not in roster_names
+        if normalize_student_name(nm) not in roster_names
     ]
     if excluded:
         print(
@@ -469,12 +640,18 @@ def build_student_records(
             f"{', '.join(excluded)}",
             file=sys.stderr,
         )
-    if overrides_blanked or overrides_not_added:
+    if overrides_blanked:
         print(
             f"[merge] 🚨 강제 반 진도({sorted(OVERRIDE_CLASS_CODES)}) 블록을 진도계획표에서 "
-            f"찾지 못함. 진도 비움(roster 유지): {overrides_blanked or '없음'} / "
-            f"개인 블록 없어 미생성: {overrides_not_added or '없음'}. "
+            f"찾지 못해 진도를 비움(roster 유지): {overrides_blanked}. "
             f"진도계획표에 반 블록이 있는지 운영자 확인 필요.",
+            file=sys.stderr,
+        )
+    if overrides_not_enrolled:
+        print(
+            f"[merge] 반 강제 매핑({sorted(OVERRIDE_CLASS_CODES)})에 있으나 현재 진도계획표에 "
+            f"학생 블록이 없어 생성 제외: {overrides_not_enrolled}. "
+            f"퇴원생이면 정상, 재원생이면 진도계획표에 블록을 추가하세요.",
             file=sys.stderr,
         )
 
@@ -509,6 +686,7 @@ def main():
     mf = load_mathflat_all(output_dir)
     pg = load_progress(progress_json)
     records = build_student_records(mf, pg)
+    excluded_students = find_excluded_students(mf, pg)
 
     out_path = output_dir / f"merged_{year}_{month:02d}.json"
     with out_path.open("w", encoding="utf-8") as f:
@@ -518,6 +696,11 @@ def main():
             "students": records,
         }, f, ensure_ascii=False, indent=2)
 
+    # 진단 파일: 왜 특정 학생이 제외됐는지 사후 확인용 (점수·학습 상세는 넣지 않음)
+    excl_path = output_dir / f"excluded_students_{year}_{month:02d}.json"
+    with excl_path.open("w", encoding="utf-8") as f:
+        json.dump(excluded_students, f, ensure_ascii=False, indent=2)
+
     # 리포트
     n_total = len(records)
     n_both = sum(1 for r in records if r["has_evaluations"] and r["has_progress"])
@@ -525,10 +708,13 @@ def main():
     n_only_prog = sum(1 for r in records if not r["has_evaluations"] and r["has_progress"])
 
     print(f"✅ 병합 완료: {year}년 {month}월")
-    print(f"   전체 학생: {n_total}명")
+    print(f"   생성 대상 (현재 재원생): {n_total}명")
     print(f"     ├─ 완전 (매쓰플랫 + 진도계획표 ): {n_both}명")
     print(f"     ├─ 매쓰플랫만 있음 ⚠️: {n_only_math}명")
     print(f"     └─ 진도계획표만 있음 (평가 없음): {n_only_prog}명")
+    print(f"   자동 제외 (진도계획표에 없음): {len(excluded_students)}명")
+    for e in excluded_students:
+        print(f"     · {e['grade']} {e['name']} | 평가 {e['mathflat_evaluation_count']}건 | {e['reason']}")
     print()
     print("   ⚠️ 경고 대상 학생:")
     has_warn = False
@@ -549,6 +735,7 @@ def main():
         print(f"     {r['code']:8s} {r['name']:5s} | 주간평가 {n_w}건, 선행평가 {n_u}건 | 진도({roles or 'X'})")
 
     print(f"\n   출력: {out_path}")
+    print(f"   진단: {excl_path}")
 
 
 if __name__ == "__main__":
