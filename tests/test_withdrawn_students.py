@@ -160,7 +160,7 @@ def test_5_stale_records_filtered_by_roster():
     stale["name"] = "지난달퇴원생"
     stale["ai_comment"] = "지난달에 생성된 코멘트"
 
-    roster = M.progress_roster_names(pg)
+    roster = M.active_roster_names(pg)
     kept, dropped = M.filter_records_to_roster(current + [stale], roster)
 
     assert [r["name"] for r in kept] == ["현재생"]
@@ -188,29 +188,48 @@ def _mf_four():
     ])
 
 
-def test_6_override_student_absent_from_progress_is_not_resurrected():
-    """반 블록이 존재해도, 진도계획표에 자기 블록이 없는 매핑 학생은 생성하지 않는다."""
-    # 중3S2 반 블록 = 박관우 이름으로 존재. 나머지 3명은 진도계획표에 블록 없음.
+def test_6_shared_class_block_present_all_four_enrolled():
+    """[공유 반 테스트 1] 중3S2 반 블록이 있으면 개인 블록이 없어도 4명 모두 재원생."""
     class_block = prog_block("중3S2", "박관우", "반공통교재")
-    pg = make_progress([class_block])
+    pg = make_progress([class_block])   # 4명 모두 개인 블록 없음
+
+    recs = M.build_student_records(_mf_four(), pg)
+    by = _by_name(recs)
+    excluded = _excl_by_name(M.find_excluded_students(_mf_four(), pg))
+
+    for nm in S2_FOUR:
+        assert nm in by, f"{nm} 누락 — 공유 반 재원생이 제외됨"
+        assert by[nm]["progress_source"] == "중3S2"
+        assert by[nm]["progress"]["roles"] == class_block["roles"]
+        # 제외 목록에 나타나면 안 됨
+        assert nm not in excluded, f"{nm}이(가) 제외 목록에 잘못 표시됨"
+
+    # 평가 데이터는 학생별로 각각 연결 (진도만 공유)
+    for nm in S2_FOUR:
+        assert by[nm]["has_evaluations"] is True
+    # 학생별로 1장씩 → 시트명이 서로 달라야 함
+    sheets = {f"{by[nm]['code']}_{by[nm]['name']}" for nm in S2_FOUR}
+    assert len(sheets) == 4
+
+
+def test_6b_shared_class_block_missing_none_enrolled():
+    """[공유 반 테스트 2] 반 블록이 없으면 매핑에 이름이 있어도 자동 포함하지 않는다."""
+    pg = make_progress([prog_block("중1A", "무관학생", "아무교재")])   # 중3S2 블록 없음
 
     recs = M.build_student_records(_mf_four(), pg)
     names = {r["name"] for r in recs}
+    excluded = _excl_by_name(M.find_excluded_students(_mf_four(), pg))
 
-    # 진도계획표에 블록이 있는 박관우만 생성
-    assert names == {"박관우"}
-    for nm in ("주소연", "이정원", "박태상"):
-        assert nm not in names, f"{nm}이(가) 반 강제 매핑으로 부활함"
-
-    # 제외 목록에는 사유와 함께 나타남
-    by_excl = _excl_by_name(M.find_excluded_students(_mf_four(), pg))
-    for nm in ("주소연", "이정원", "박태상"):
-        assert nm in by_excl
-        assert "반 강제 매핑" in by_excl[nm]["reason"]
+    for nm in S2_FOUR:
+        assert nm not in names, f"{nm}이(가) 반 블록 없이 부활함"
+        # 빈 진도로 잘못 생성되지 않고, 제외 사유가 명확해야 함
+        assert nm in excluded
+        assert "공유 반 진도 블록" in excluded[nm]["reason"]
+        assert "중3S2" in excluded[nm]["reason"]
 
 
-def test_6b_enrolled_override_students_still_get_class_progress():
-    """진도계획표에 블록이 있는 매핑 학생은 기존대로 반 진도를 받는다(기능 유지)."""
+def test_6c_shared_class_block_wins_over_personal_block():
+    """개인 블록이 있어도 반 블록이 우선이고, 개인 교재는 노출되지 않는다."""
     class_block = prog_block("중3S2", "박관우", "반공통교재")
     pg = make_progress([
         class_block,
@@ -220,11 +239,10 @@ def test_6b_enrolled_override_students_still_get_class_progress():
 
     by = _by_name(M.build_student_records(_mf_four(), pg))
 
-    for nm in ("박관우", "박태상", "이정원"):
+    for nm in S2_FOUR:
         assert by[nm]["progress_source"] == "중3S2"
         assert by[nm]["code"] == "중3S2"
         assert by[nm]["progress"]["roles"] == class_block["roles"]
-    # 개인 교재는 어디에도 노출되지 않음
     all_교재 = [
         role["교재"]
         for r in by.values() if r["progress"]
@@ -232,8 +250,41 @@ def test_6b_enrolled_override_students_still_get_class_progress():
     ]
     assert "박태상개인교재" not in all_교재
     assert "이정원개인교재" not in all_교재
-    # 진도계획표에 없는 주소연은 제외
-    assert "주소연" not in by
+
+
+def test_6d_shared_class_students_survive_pre_generation_filter():
+    """[공유 반 테스트 4] 공유 반 학생이 생성 직전 2차 필터에서 제거되지 않는다."""
+    class_block = prog_block("중3S2", "박관우", "반공통교재")
+    pg = make_progress([class_block, prog_block("중1A", "개인블록학생", "RPM")])
+
+    records = M.build_student_records(_mf_four(), pg)
+
+    # ★ 개인 블록만 보는 명단으로 거르면 4명이 사라진다 (회귀 방지용 대조군)
+    personal_only = M.progress_roster_names(pg)
+    _, dropped_wrong = M.filter_records_to_roster(records, personal_only)
+    assert {r["name"] for r in dropped_wrong} == {"주소연", "이정원", "박태상"}
+
+    # 실제 사용하는 active 명단으로는 아무도 탈락하지 않아야 한다
+    active = M.active_roster_names(pg)
+    kept, dropped = M.filter_records_to_roster(records, active)
+    assert not dropped
+    for nm in S2_FOUR:
+        assert nm in {r["name"] for r in kept}
+
+
+def test_6e_active_roster_is_union_of_personal_and_shared():
+    """재원생 집합 = 개인 블록 학생 ∪ 유효 공유 반 학생."""
+    class_block = prog_block("중3S2", "박관우", "반공통교재")
+    pg = make_progress([class_block, prog_block("중1A", "개인학생", "RPM")])
+
+    assert M.progress_roster_names(pg) == {"박관우", "개인학생"}
+    assert set(M.valid_shared_class_students(pg)) == set(S2_FOUR)
+    assert M.active_roster_names(pg) == set(S2_FOUR) | {"개인학생"}
+
+    # 반 블록이 없으면 공유 반 집합이 비고, active == 개인 블록 집합
+    pg_no_class = make_progress([prog_block("중1A", "개인학생", "RPM")])
+    assert M.valid_shared_class_students(pg_no_class) == {}
+    assert M.active_roster_names(pg_no_class) == {"개인학생"}
 
 
 # ============ 테스트 7: 진도 40명 / 매쓰플랫 48명 규모 시나리오 ============
@@ -258,7 +309,7 @@ def test_7_roster_size_is_bounded_by_progress_sheet():
 
     # 사용자가 3명 체크 해제 → 최종 생성은 37명 (최대 40명을 넘지 않음)
     selected = recs[:37]
-    kept, dropped = M.filter_records_to_roster(selected, M.progress_roster_names(pg))
+    kept, dropped = M.filter_records_to_roster(selected, M.active_roster_names(pg))
     assert len(kept) == 37 and not dropped
 
 

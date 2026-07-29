@@ -67,11 +67,11 @@ def test_cache_scenario_withdrawn_student_not_resurrected():
 S2_FOUR = ["주소연", "이정원", "박태상", "박관우"]
 
 
-def test_class_override_applies_to_enrolled_members():
-    """중3S2 블록이 있으면 **진도계획표에 등록된** 매핑 학생이 그 진도를 사용, 개인 블록은 무시.
+def test_class_override_applies_to_all_four():
+    """중3S2 블록이 있으면 4명 모두 그 진도를 사용, 개인 블록은 무시.
 
-    ※ 정책 변경(퇴원생 차단): 예전에는 진도계획표에 없는 매핑 학생도 force-add 했으나,
-      이제 재원 판정은 진도계획표만 한다. 주소연은 블록이 없으므로 생성되지 않는다.
+    ※ 중3S2 4명은 개인 블록 없이 반 블록 진도를 공유하는 **재원생**이다.
+      반 블록이 진도계획표에 있으면 개인 블록이 없어도 생성 대상이다.
     """
     class_block = prog_block("중3S2", "박관우", "쎈수학3(상)", "풍산자필수유형")
     personal_taesang = prog_block("중3A", "박태상", "박태상개인교재")
@@ -87,7 +87,7 @@ def test_class_override_applies_to_enrolled_members():
     recs = M.build_student_records(mf, pg)
     by = _by_name(recs)
 
-    for nm in ("박관우", "박태상", "이정원"):
+    for nm in S2_FOUR:
         assert nm in by, f"{nm} 누락"
         r = by[nm]
         assert r["progress_source"] == "중3S2", f"{nm} 진도 출처 != 중3S2"
@@ -95,9 +95,6 @@ def test_class_override_applies_to_enrolled_members():
         assert r["school_level"] == "중학교" and r["grade"] == "3"
         # 진도 내용이 반 블록과 동일해야 함
         assert r["progress"]["roles"] == class_block["roles"], f"{nm} 진도 불일치"
-
-    # 진도계획표에 블록이 없는 매핑 학생은 부활하지 않음
-    assert "주소연" not in by
 
     # 개인 블록 교재가 어떤 학생 출력에도 섞이지 않아야 함
     all_교재 = [
@@ -185,19 +182,14 @@ def test_matrix_1_class_present_personal_present():
 
 
 def test_matrix_2_class_present_personal_absent():
-    """② 반 블록 O + 개인 블록 X → 반 블록에 이름이 있는 학생만 생성.
-
-    ※ 정책 변경(퇴원생 차단): force-add 제거. 반 블록은 '진도 출처'일 뿐
-      '재원 명단'이 아니므로, 자기 블록이 없는 3명은 생성 대상이 아니다.
-    """
+    """② 반 블록 O + 개인 블록 X → 4명 모두 중3S2 진도(공유 반 재원생)."""
     class_block = prog_block("중3S2", "박관우", "반공통")
     pg = make_progress([class_block])  # 나머지 3명 개인 블록 없음
     by = _by_name(M.build_student_records(_mf_four(), pg))
-
-    assert by["박관우"]["progress"]["roles"] == class_block["roles"]
-    assert by["박관우"]["progress_source"] == "중3S2"
-    for nm in ("주소연", "이정원", "박태상"):
-        assert nm not in by, f"{nm}이(가) force-add로 부활함"
+    for nm in S2_FOUR:
+        assert nm in by
+        assert by[nm]["progress"]["roles"] == class_block["roles"]
+        assert by[nm]["progress_source"] == "중3S2"
 
 
 def test_matrix_3_class_absent_personal_present():

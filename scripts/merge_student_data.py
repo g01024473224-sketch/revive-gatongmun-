@@ -440,8 +440,51 @@ def iter_progress_roster(progress_data: dict):
 
 
 def progress_roster_names(progress_data: dict) -> set[str]:
-    """현재 진도계획표에 존재하는 학생의 **정규화 이름** 집합 = 현재 재원생 명단."""
+    """진도계획표에 **개인 학생 블록**이 있는 학생의 정규화 이름 집합.
+
+    ※ 이것만으로는 재원생 전체가 아니다. 공유 반 학생(개인 블록 없이 반 블록 진도를
+      함께 쓰는 학생)은 포함되지 않으므로, 재원 판정에는 active_roster_names()를 쓸 것.
+    """
     return {norm for _, _, _, norm in iter_progress_roster(progress_data)}
+
+
+def find_class_blocks(progress_data: dict) -> dict[str, dict]:
+    """진도계획표에서 반 블록(학생코드 == 반코드)을 찾아 {반코드: 블록}으로 반환.
+
+    같은 반코드 블록이 여러 개면 첫 번째를 사용한다. 반 블록은 특정 대표 학생
+    이름이 아니라 **반코드**로 식별하므로, 반 대표가 바뀌어도 동작한다.
+    """
+    blocks: dict[str, dict] = {}
+    for p in progress_data.get("students", []):
+        code = p.get("code")
+        if code in OVERRIDE_CLASS_CODES and code not in blocks:
+            blocks[code] = p
+    return blocks
+
+
+def valid_shared_class_students(progress_data: dict) -> dict[str, str]:
+    """공유 반 진도로 재원이 확인되는 학생 → {정규화 이름: 반코드}.
+
+    CLASS_PROGRESS_OVERRIDES에 등록되어 있고 **그 반 블록이 현재 진도계획표에
+    실제로 존재**하는 학생만 포함한다. 반 블록이 없으면 하드코딩된 이름만으로는
+    절대 재원생으로 인정하지 않는다(퇴원생 부활 방지).
+    """
+    class_blocks = find_class_blocks(progress_data)
+    return {
+        normalize_student_name(name): cls
+        for name, cls in CLASS_PROGRESS_OVERRIDES.items()
+        if cls in class_blocks
+    }
+
+
+def active_roster_names(progress_data: dict) -> set[str]:
+    """현재 재원생의 정규화 이름 집합 (★ 재원 판정의 단일 기준).
+
+        active = 개인 진도 블록 보유 학생 ∪ 반 블록이 존재하는 공유 반 학생
+
+    중3S2처럼 개인 블록 없이 반 블록 진도를 공유하는 학생도 재원생이다.
+    """
+    return progress_roster_names(progress_data) | set(valid_shared_class_students(progress_data))
 
 
 def progress_roster_keys(progress_data: dict) -> set[tuple[str, str, str]]:
@@ -465,6 +508,10 @@ def filter_records_to_roster(
 
     UI 세션에 남아 있던 과거 레코드가 최종 생성에 섞이는 것을 막기 위한
     **2차 방어선**이다. 반환: (통과한 레코드, 제외된 레코드)
+
+    ※ roster_names에는 반드시 active_roster_names()(개인 블록 ∪ 공유 반) 결과를
+      넘길 것. progress_roster_names()만 넘기면 공유 반 학생이 생성 직전에
+      사라진다(미리보기엔 보이는데 최종 생성에서 누락되는 버그).
     """
     kept, dropped = [], []
     for r in records:
@@ -482,21 +529,27 @@ def find_excluded_students(
     build_student_records()의 반환 형식을 바꾸면 호출부가 연쇄로 깨지므로
     제외 학생은 이 별도 함수로 조회한다. 생성 대상에는 절대 포함되지 않는다.
 
+    판정 순서:
+      1) 개인 진도 블록이 있으면 재원생 → 제외 안 함
+      2) 없으면 CLASS_PROGRESS_OVERRIDES 확인
+      3) 공유 반 매핑이 있고 그 반 블록이 진도계획표에 존재하면 재원생 → 제외 안 함
+      4) 둘 다 아닐 때만 제외 학생으로 처리
+
     반환 원소: {
       "name", "grade"(예: "중2"), "school_level", "grade_num",
       "reason", "has_mathflat_data", "has_progress",
       "mathflat_evaluation_count",
     }
     """
-    roster = progress_roster_names(progress_data)
+    active = active_roster_names(progress_data)          # 개인 블록 ∪ 유효 공유 반
     override_names = {normalize_student_name(n) for n in CLASS_PROGRESS_OVERRIDES}
 
     excluded: list[dict] = []
     seen: set[tuple[str, str, str]] = set()
     for (level, grade, name), evals in all_mathflat.get("by_grade_name", {}).items():
         norm = normalize_student_name(name)
-        if norm in roster:
-            continue
+        if norm in active:
+            continue          # 개인 블록 또는 유효한 공유 반 블록으로 재원 확인됨
         key = student_key(level, grade, name)
         if key in seen:
             continue
@@ -504,7 +557,12 @@ def find_excluded_students(
 
         reason = "현재 진도계획표에 없음"
         if norm in override_names:
-            reason = "현재 진도계획표에 없음 (반 강제 매핑에는 있으나 재원 확인 불가)"
+            # 공유 반 매핑은 있는데 그 반 블록 자체가 진도계획표에 없는 경우
+            cls = CLASS_PROGRESS_OVERRIDES.get(name) or next(
+                (c for n, c in CLASS_PROGRESS_OVERRIDES.items()
+                 if normalize_student_name(n) == norm), "?"
+            )
+            reason = f"지정된 공유 반 진도 블록('{cls}')을 진도계획표에서 찾을 수 없음"
 
         excluded.append({
             "name": name,
@@ -536,16 +594,20 @@ def build_student_records(
     매쓰플랫 + 진도계획표를 병합하여 학생별 통합 레코드 생성.
 
     ★ 가통문 생성 대상(roster)의 단일 기준은 **현재 진도계획표** 다.
-      - 진도계획표 학생 블록으로 인식된 학생만 가통문을 생성한다.
+
+        재원생 = 개인 진도 블록 보유 학생 ∪ 반 블록이 존재하는 공유 반 학생
+
       - 매쓰플랫은 그 학생의 평가 데이터를 보완하는 입력일 뿐, 학생을 새로 만들지 않는다.
-      - 매쓰플랫에만 있고 진도계획표에 없는 학생(퇴원·과거 학생)은 조용히 제외(개발 로그).
+      - 개인 블록도 유효한 공유 반도 없는 학생(퇴원·과거 학생)은 제외(개발 로그 + 진단 파일).
       - 진도계획표에만 있고 평가가 없는 학생은 유지 → 레이아웃 B(평가 없음).
 
-    ★ 반 진도 강제 적용(CLASS_PROGRESS_OVERRIDES):
-      - 지정 학생은 진도계획표의 반코드(예: 중3S2) 블록 진도를 항상 사용.
-      - 반 블록이 없으면 다른 학생 진도를 대입하지 않고 경고만 남긴다.
-      - ★ 단, 이 매핑은 재원 여부를 바꾸지 않는다. 진도계획표에 학생 블록이 없으면
-        매핑에 이름이 있어도 생성하지 않는다(퇴원생 부활 방지).
+    ★ 공유 반 진도(CLASS_PROGRESS_OVERRIDES):
+      - 중3S2처럼 개인 블록 없이 반 블록 진도를 함께 쓰는 반이 존재한다.
+      - 지정 학생은 진도계획표의 반코드(예: 중3S2) 블록 진도를 항상 사용하며,
+        개인 블록이 따로 있어도 반 블록이 우선이다.
+      - 재원 근거는 '하드코딩된 이름'이 아니라 '진도계획표에 존재하는 반 블록'이다.
+        반 블록이 없으면 매핑에 이름이 있어도 생성하지 않는다(퇴원생 부활 방지).
+      - 반 블록은 반코드로 직접 조회하므로 특정 대표 학생 이름에 의존하지 않는다.
 
     ★ 이름 비교는 normalize_student_name()으로 공백을 제거한 뒤 수행하므로
       "김 민수" / " 김민수 " 같은 표기 차이로 재원생이 잘못 제외되지 않는다.
@@ -553,15 +615,9 @@ def build_student_records(
     mathflat_by_key = all_mathflat["by_grade_name"]
     mathflat_index = build_mathflat_index(mathflat_by_key)
     avg_table = compute_national_averages(all_mathflat["raw"])
-    progress_students = progress_data.get("students", [])
 
-    # 반 블록(반코드 == 학생코드) 인덱스 — 강제 적용 학생의 진도 원천.
-    # 같은 반코드 블록이 여러 개면 첫 번째를 반 진도로 사용(특정 대표 이름에 의존하지 않음).
-    class_blocks: dict[str, dict] = {}
-    for p in progress_students:
-        c = p.get("code")
-        if c in OVERRIDE_CLASS_CODES and c not in class_blocks:
-            class_blocks[c] = p
+    # 반 블록(반코드 == 학생코드) 인덱스 — 공유 반 학생의 진도 원천.
+    class_blocks = find_class_blocks(progress_data)
 
     records: list[dict] = []
     roster_names: set[str] = set()
@@ -619,14 +675,34 @@ def build_student_records(
         ))
         roster_names.add(norm_name)
 
-    # ===== 2) 반 매핑에만 있고 진도계획표에는 없는 학생 → 생성하지 않음 =====
-    # 예전에는 반 블록이 존재하면 매핑 속 4명을 강제로 roster에 추가(force-add)했으나,
-    # 그 경로로 퇴원생이 매달 되살아났다. 반 매핑은 '진도 출처'만 결정하고
-    # '재원 여부'는 오직 진도계획표가 결정한다.
-    overrides_not_enrolled = [
-        nm for nm, norm in ((nm, normalize_student_name(nm)) for nm in CLASS_PROGRESS_OVERRIDES)
-        if norm not in roster_names
-    ]
+    # ===== 2) 공유 반 학생 추가 (★ 그 반 블록이 진도계획표에 실제로 있을 때만) =====
+    # 중3S2처럼 개인 블록 없이 반 블록 진도를 함께 쓰는 학생도 엄연한 재원생이다.
+    # 재원 근거는 '하드코딩된 이름'이 아니라 '진도계획표에 존재하는 반 블록'이다.
+    #   반 블록 O → 재원생으로 인정하고 반 진도 사용
+    #   반 블록 X → 이름이 매핑에 있어도 생성하지 않음 (퇴원생 부활 방지)
+    overrides_no_class_block: list[str] = []
+    for name, cls in CLASS_PROGRESS_OVERRIDES.items():
+        norm = normalize_student_name(name)
+        if norm in roster_names:
+            continue                      # 1)에서 개인 블록으로 이미 처리됨
+        block = class_blocks.get(cls)
+        if block is None:
+            overrides_no_class_block.append(name)
+            continue
+        lg = grade_to_level_grade(cls)
+        if not lg:
+            continue
+        level, grade = lg
+        evals, ev_level, ev_grade, ev_warn = _find_mathflat_evals(
+            mathflat_index, level, grade, name
+        )
+        records.append(_build_record(
+            code=cls, name=name, level=level, grade=grade,
+            progress=block, progress_source=cls,
+            evals=evals, eval_level=ev_level, eval_grade=ev_grade,
+            avg_table=avg_table, dev_warnings=[ev_warn] if ev_warn else [],
+        ))
+        roster_names.add(norm)
 
     # ===== 개발/운영자 로그 (학부모 출력 X — stderr → 실행 콘솔에 표시) =====
     excluded = [
@@ -647,11 +723,11 @@ def build_student_records(
             f"진도계획표에 반 블록이 있는지 운영자 확인 필요.",
             file=sys.stderr,
         )
-    if overrides_not_enrolled:
+    if overrides_no_class_block:
         print(
-            f"[merge] 반 강제 매핑({sorted(OVERRIDE_CLASS_CODES)})에 있으나 현재 진도계획표에 "
-            f"학생 블록이 없어 생성 제외: {overrides_not_enrolled}. "
-            f"퇴원생이면 정상, 재원생이면 진도계획표에 블록을 추가하세요.",
+            f"[merge] 🚨 지정된 공유 반 진도 블록({sorted(OVERRIDE_CLASS_CODES)})을 "
+            f"진도계획표에서 찾을 수 없어 생성 제외: {overrides_no_class_block}. "
+            f"재원생이면 진도계획표에 반 블록을 추가하세요.",
             file=sys.stderr,
         )
 

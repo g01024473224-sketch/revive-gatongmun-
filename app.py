@@ -44,7 +44,7 @@ from merge_student_data import (
     load_progress,
     build_student_records,
     find_excluded_students,
-    progress_roster_names,
+    active_roster_names,
     filter_records_to_roster,
     normalize_student_name,
 )
@@ -289,7 +289,9 @@ if st.button("🔍 학생 목록 미리보기", type="secondary", use_container_
         _clear_student_selection()
         st.session_state["merge_records"] = records
         st.session_state["excluded_students"] = excluded_students
-        st.session_state["roster_names"] = sorted(progress_roster_names(pg))
+        # 개인 블록 ∪ 공유 반 학생 — 생성 직전 2차 필터에서 동일 기준을 써야
+        # 미리보기엔 보이던 공유 반 학생이 최종 생성에서 사라지지 않는다.
+        st.session_state["roster_names"] = sorted(active_roster_names(pg))
         st.session_state["merge_year"] = int(year)
         st.session_state["merge_month"] = int(month)
         # 기본값: 모든 학생 선택
@@ -459,7 +461,8 @@ if "merge_records" in st.session_state:
             status.info("🔎 현재 진도계획표 기준으로 최종 대상 검증 중...")
             progress_json_v = OUTPUT / f"progress_{year_v}_{month_v:02d}.json"
             if progress_json_v.exists():
-                roster = progress_roster_names(load_progress(progress_json_v))
+                # 개인 블록 학생 + 유효한 공유 반 학생을 모두 인정
+                roster = active_roster_names(load_progress(progress_json_v))
             else:
                 # 진도계획표 JSON이 없으면 미리보기 시점의 명단으로 대체 (열린 실패 방지)
                 roster = set(st.session_state.get("roster_names", []))
