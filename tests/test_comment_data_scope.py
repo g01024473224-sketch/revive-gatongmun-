@@ -11,7 +11,9 @@ import generate_comments as G
 import render_gatongmun as R
 
 
-def _record(*, with_progress=True, with_completed=True, tp_plan=False, tp_done=False):
+def _record(*, with_progress=True, with_completed=True, tp_plan=False, tp_done=False,
+            questions=150):
+    """questions: 완료 문항 수 (기본 150 = AI 코멘트 생성 대상)."""
     r = {
         "code": "중1A", "name": "홍길동", "school_level": "중학교", "grade": "1",
         "progress_source": "self",
@@ -20,8 +22,13 @@ def _record(*, with_progress=True, with_completed=True, tp_plan=False, tp_done=F
         "analytics": {}, "pending_retests": [],
         "warnings": [], "dev_warnings": [],
         "has_evaluations": with_completed, "has_progress": with_progress,
+        "completed_question_count": questions if with_completed else 0,
     }
     if with_completed:
+        r["all_activities"] = [
+            {"단원명": "중1 방정식", "재시차수": 0, "점수": 88,
+             "문항수": questions, "난이도": 2},
+        ]
         r["weekly_evals"] = [{"단원명": "중1 방정식", "재시차수": 0, "점수": 88,
                               "주차": 1, "전국평균": 75}]
         r["analytics"] = {
@@ -128,6 +135,7 @@ def test_7_cache_with_old_policy_version_is_regenerated():
 def test_8_cache_with_current_policy_version_is_reused():
     rec = _record()
     rec["ai_comment"] = "현재 정책 코멘트입니다."
+    rec["ai_comment_status"] = G.STATUS_GENERATED
     rec["ai_comment_policy_version"] = G.AI_COMMENT_POLICY_VERSION
     assert G.needs_comment_regeneration(rec) is False
     # force가 걸리면 그래도 재생성
@@ -141,21 +149,21 @@ def test_8b_missing_comment_always_regenerated():
 
 
 def test_8c_policy_version_value():
-    assert G.AI_COMMENT_POLICY_VERSION == "completed-learning-only-v1"
+    assert G.AI_COMMENT_POLICY_VERSION == "completed-learning-min-101-questions-v1"
 
 
 # ===================== 테스트 9 — 미래 진도만 있는 학생 =====================
 
-def test_9_progress_only_student_gets_safe_default_comment():
+def test_9_progress_only_student_gets_no_comment():
+    """완료 학습이 없으면 기본 문구도 넣지 않고 코멘트를 비운다."""
     rec = _record(with_completed=False)
-    assert G.has_completed_learning(rec) is False
+    assert G.calculate_completed_question_count(rec) == 0
+    assert G.is_ai_comment_eligible(rec) is False
 
-    # 안전 기본 코멘트: 미래 교재·단원이 들어가지 않는다
-    c = G.NO_DATA_COMMENT
-    assert "공통수학2" not in c
-    assert "행렬" not in c
-    assert "예정" not in c
-    assert "평가 자료가 충분하지 않아" in c
+    G.mark_below_threshold(rec)
+    assert rec["ai_comment"] == ""
+    assert rec["ai_comment_status"] == "below_question_threshold"
+    assert not hasattr(G, "NO_DATA_COMMENT"), "기본 안내 문구는 제거되어야 한다"
 
 
 def test_9b_progress_only_prompt_has_no_achievement_data():
@@ -167,7 +175,7 @@ def test_9b_progress_only_prompt_has_no_achievement_data():
 
 
 def test_9c_student_with_completed_data_is_eligible():
-    assert G.has_completed_learning(_record()) is True
+    assert G.is_ai_comment_eligible(_record()) is True
 
 
 # ===================== 테스트 10 — 과거·미래에 같은 단원 =====================

@@ -154,6 +154,10 @@ def test_20_renderer_strips_title_as_last_defense():
         "warnings": [], "dev_warnings": [],
         "has_evaluations": False, "has_progress": True,
         "ai_comment": f"# 3월 학습 코멘트(송지후)\n\n{BODY}",
+        # 코멘트 영역이 그려지려면 완료 문항 100개 초과 + 생성 성공 상태여야 한다
+        "all_activities": [{"단원명": "삼각비", "재시차수": 0, "점수": 80,
+                            "문항수": 150, "난이도": 2}],
+        "ai_comment_status": "generated",
     }
     wb = openpyxl.Workbook()
     wb.remove(wb.active)

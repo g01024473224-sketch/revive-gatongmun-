@@ -33,6 +33,26 @@ from openpyxl.worksheet.worksheet import Worksheet
 sys.path.insert(0, str(Path(__file__).parent))
 from comment_sanitizer import sanitize_ai_comment
 from parse_progress import progress_item_has_content
+from merge_student_data import (
+    COMMENT_QUESTION_THRESHOLD,
+    calculate_completed_question_count,
+)
+
+
+def should_render_ai_comment(record: dict) -> bool:
+    """AI 코멘트 섹션을 그릴지 판정.
+
+    완료 문항이 100개 이하면 제목·본문·테두리·병합셀을 **아예 만들지 않는다.**
+    (빈 코멘트 박스가 남지 않도록 — 학부모에겐 처음부터 코멘트 섹션이 없는 문서로 보임)
+
+    구형 레코드(status 없음) 호환: 상태 필드가 없으면 문항 수와 본문 유무로만 판단한다.
+    """
+    if not str(record.get("ai_comment") or "").strip():
+        return False
+    status = record.get("ai_comment_status")
+    if status is not None and status != "generated":
+        return False
+    return calculate_completed_question_count(record) > COMMENT_QUESTION_THRESHOLD
 
 try:
     from holidays_kr import get_kr_holiday_days
@@ -582,8 +602,10 @@ def render_student_sheet(wb: Workbook, student: dict, year: int, month: int,
         next_row = render_calendar(ws, next_row, year, month, small=False,
                                     start_col="A", end_col="M")
 
-    # AI 코멘트 (있으면) — 최종 방어선: 제목/헤더가 섞여 들어와도 여기서 제거
-    if student.get("ai_comment"):
+    # AI 코멘트 — 완료 문항 100개 초과 + 생성 성공한 학생에게만 섹션을 만든다.
+    # (미달 학생은 제목·본문·테두리·행 높이 무엇도 생성하지 않음)
+    if should_render_ai_comment(student):
+        # 최종 방어선: 제목/헤더가 섞여 들어와도 여기서 제거
         comment = sanitize_ai_comment(student["ai_comment"], student.get("name", ""), month)
         if comment:
             next_row = render_ai_comment(ws, next_row, comment)

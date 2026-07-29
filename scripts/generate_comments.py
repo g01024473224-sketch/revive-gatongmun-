@@ -32,15 +32,21 @@ MAX_TOKENS = 700
 
 # AI 코멘트 데이터 정책 버전.
 # 정책이 바뀌면 이 값을 올린다 → 이전 정책으로 만든 캐시 코멘트는 자동 무효화된다.
-#   completed-learning-only-v1: 매쓰플랫 '완료' 데이터만 사용 (진도계획표 예정 데이터 제외)
-AI_COMMENT_POLICY_VERSION = "completed-learning-only-v1"
+#   completed-learning-only-v1        : 매쓰플랫 '완료' 데이터만 사용
+#   completed-learning-min-101-questions-v1 : + 완료 문항 100개 초과 학생만 생성
+AI_COMMENT_POLICY_VERSION = "completed-learning-min-101-questions-v1"
 
-# 완료 학습 데이터가 전혀 없는 학생에게 쓰는 안전한 기본 코멘트.
-# (미래 진도를 근거로 학습 성취를 지어내지 않기 위함)
-NO_DATA_COMMENT = (
-    "이번 기간에는 채점된 학습지와 평가 자료가 충분하지 않아 학습 성취를 구체적으로 "
-    "말씀드리기 어렵습니다. 다음 기간에는 학습 참여와 평가 기록을 바탕으로 자세한 "
-    "내용을 전해드릴 수 있도록 지도하겠습니다."
+# 코멘트 상태 (정상 미표시 / 오류를 구분하기 위함)
+STATUS_GENERATED = "generated"                    # 생성 성공 → 코멘트 영역 표시
+STATUS_BELOW_THRESHOLD = "below_question_threshold"  # 100문항 이하 → 정상 미표시
+STATUS_FAILED = "failed"                          # 생성 대상인데 실패 → 오류
+
+# 문항 수 기준 판정은 merge_student_data 의 공통 함수를 그대로 쓴다.
+# (API 호출 / 캐시 재사용 / Excel 표시 세 단계가 같은 기준을 쓰도록)
+from merge_student_data import (  # noqa: E402
+    COMMENT_QUESTION_THRESHOLD,
+    calculate_completed_question_count,
+    is_ai_comment_eligible,
 )
 
 
@@ -63,24 +69,33 @@ def build_completed_learning_context(record: dict) -> dict:
     }
 
 
-def has_completed_learning(record: dict) -> bool:
-    """채점된 학습/평가 기록이 하나라도 있는지 (AI 코멘트 생성 가능 여부)."""
-    ctx = build_completed_learning_context(record)
-    return bool(
-        ctx["weekly_evals"]
-        or ctx["unit_evals"]
-        or (ctx["analytics"] or {}).get("total_count")
-    )
+def mark_below_threshold(record: dict, question_count: int | None = None) -> None:
+    """100문항 이하 학생을 '정상 미표시' 상태로 정리한다.
+
+    기본 안내 문구를 넣지 않고 코멘트를 비워, 가통문에서 영역 자체가 사라지게 한다.
+    (이전 정책의 NO_DATA_COMMENT 캐시도 여기서 함께 제거된다)
+    """
+    if question_count is None:
+        question_count = calculate_completed_question_count(record)
+    record["completed_question_count"] = question_count
+    record["ai_comment"] = ""
+    record["ai_comment_status"] = STATUS_BELOW_THRESHOLD
+    record["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
 
 
 def needs_comment_regeneration(record: dict, force: bool = False) -> bool:
-    """캐시된 코멘트를 재생성해야 하는지 판정.
+    """캐시된 코멘트를 재생성(=API 호출)해야 하는지 판정.
 
-    정책 버전이 없거나(구버전 캐시) 현재 버전과 다르면 무효화한다.
+    ★ 100문항 이하 학생은 캐시 유무·정책 버전과 무관하게 절대 재생성하지 않는다.
+      (mark_below_threshold()로 조용히 정리하면 되므로 API를 부를 이유가 없다)
     """
+    if not is_ai_comment_eligible(record):
+        return False
     if force:
         return True
-    if not record.get("ai_comment"):
+    if not str(record.get("ai_comment") or "").strip():
+        return True
+    if record.get("ai_comment_status") != STATUS_GENERATED:
         return True
     return record.get("ai_comment_policy_version") != AI_COMMENT_POLICY_VERSION
 
@@ -378,30 +393,31 @@ def main():
     generated = 0
     skipped = 0
 
-    no_data = 0
+    below = 0
+    failed_names = []
     leaked = []
 
     for i, student in enumerate(data["students"], 1):
+        label = f"[{i}/{len(data['students'])}] {student['code']} {student['name']}"
+        qc = calculate_completed_question_count(student)
+        student["completed_question_count"] = qc
+
+        # 100문항 이하 → API 호출 없이 정상 미표시로 정리 (실패 아님)
+        if qc <= COMMENT_QUESTION_THRESHOLD:
+            mark_below_threshold(student, qc)
+            below += 1
+            continue
+
         if not needs_comment_regeneration(student, force):
             skipped += 1
             continue
 
-        label = f"[{i}/{len(data['students'])}] {student['code']} {student['name']}"
-
-        # 완료된 학습·평가가 없으면 AI를 부르지 않고 안전한 기본 코멘트 사용.
-        # (미래 진도를 근거로 학습 성취를 지어내지 않기 위함)
-        if not has_completed_learning(student):
-            student["ai_comment"] = NO_DATA_COMMENT
-            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
-            no_data += 1
-            print(f"  완료 학습 없음 → 기본 코멘트: {label}", flush=True)
-            continue
-
-        print(f"  생성 중: {label}", flush=True)
+        print(f"  생성 중: {label} (완료 {qc}문항)", flush=True)
 
         try:
             comment, usage = generate_comment(client, student, month)
             student["ai_comment"] = comment
+            student["ai_comment_status"] = STATUS_GENERATED
             student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
             generated += 1
 
@@ -415,6 +431,11 @@ def main():
             total_cache_read += getattr(usage, "cache_read_input_tokens", 0) or 0
             total_cache_create += getattr(usage, "cache_creation_input_tokens", 0) or 0
         except Exception as e:
+            # 생성 대상인데 실패 → 조용히 넘기지 않고 오류로 표시
+            student["ai_comment"] = ""
+            student["ai_comment_status"] = STATUS_FAILED
+            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
+            failed_names.append(student.get("name", "?"))
             print(f"    ⚠️ 실패: {e}")
             continue
 
@@ -437,8 +458,10 @@ def main():
     total_cost = cost_input + cost_output + cost_cache_create + cost_cache_read
 
     print(f"\n✅ 완료")
-    print(f"   생성: {generated}명 / 스킵(정책 버전 일치): {skipped}명 / "
-          f"완료 학습 없어 기본 코멘트: {no_data}명")
+    print(f"   AI 코멘트 생성: {generated}명 / 재사용(정책 버전 일치): {skipped}명")
+    print(f"   완료 문항 {COMMENT_QUESTION_THRESHOLD}개 이하로 코멘트 미표시: {below}명")
+    print(f"   AI 생성 실패: {len(failed_names)}명"
+          + (f" — {failed_names}" if failed_names else ""))
     if leaked:
         print(f"   ⚠️ 미래 진도 표현 의심 {len(leaked)}명 (자동 삭제 안 함, 확인 필요):")
         for nm, hits in leaked:

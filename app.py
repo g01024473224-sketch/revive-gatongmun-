@@ -47,6 +47,8 @@ from merge_student_data import (
     active_roster_names,
     filter_records_to_roster,
     normalize_student_name,
+    calculate_completed_question_count,
+    COMMENT_QUESTION_THRESHOLD,
 )
 
 # --- 페이지 설정 ---
@@ -208,6 +210,13 @@ def _progress_summary(record: dict) -> str:
         f"본행 {'O' if has_main else 'X'} | 선행 {'O' if has_ahead else 'X'} | "
         f"교재 {n_books}개 | 주차 {n_weeks}개 | {src_txt}"
     )
+
+
+def _comment_summary(record: dict) -> str:
+    """완료 문항 수와 AI 코멘트 표시 여부 요약."""
+    qc = calculate_completed_question_count(record)
+    verdict = "AI 코멘트 생성 대상" if qc > COMMENT_QUESTION_THRESHOLD else "코멘트 미표시"
+    return f"완료 문항 {qc}개 | {verdict}"
 
 
 def _progress_needs_review(record: dict) -> bool:
@@ -419,7 +428,10 @@ if "merge_records" in st.session_state:
                     badge = "⚠️ 평가X 진도O (평가 없이 진도만 — 레이아웃 B)"
                 else:
                     badge = "❌ 데이터 없음"
-                label = f"{m['code']}  {m['name']}  —  {badge}  |  {_progress_summary(m)}"
+                label = (
+                    f"{m['code']}  {m['name']}  —  {badge}  |  {_comment_summary(m)}"
+                    f"  |  {_progress_summary(m)}"
+                )
                 st.checkbox(label, key=_stu_key(m))
 
     # ---- 진도계획표 인식 확인이 필요한 학생 ----
@@ -562,10 +574,13 @@ if "merge_records" in st.session_state:
                     from generate_comments import (
                         generate_comment,
                         needs_comment_regeneration,
-                        has_completed_learning,
+                        mark_below_threshold,
                         find_future_progress_leaks,
                         AI_COMMENT_POLICY_VERSION,
-                        NO_DATA_COMMENT,
+                        COMMENT_QUESTION_THRESHOLD,
+                        calculate_completed_question_count,
+                        STATUS_GENERATED,
+                        STATUS_FAILED,
                     )
                     client = Anthropic()
 
@@ -583,32 +598,41 @@ if "merge_records" in st.session_state:
                     for nm in cleaned_names:
                         st.caption(f"AI 코멘트 제목 형식 정제: {nm}")
 
-                    generated, skipped, no_data = 0, 0, 0
-                    leaked = []
+                    generated, skipped, below = 0, 0, 0
+                    failed_names, leaked = [], []
                     n_total = len(data["students"])
 
                     for i, student in enumerate(data["students"]):
+                        qc = calculate_completed_question_count(student)
+                        student["completed_question_count"] = qc
+
+                        # 완료 문항 100개 이하 → API 호출 없이 정상 미표시로 정리
+                        # (기본 안내 문구도 넣지 않아 가통문에서 코멘트 영역이 사라짐)
+                        if qc <= COMMENT_QUESTION_THRESHOLD:
+                            mark_below_threshold(student, qc)
+                            below += 1
+                            continue
+
                         # 정책 버전이 다르면 캐시 무효 → 재생성
                         if not needs_comment_regeneration(student, force_regen):
                             skipped += 1
                             continue
 
-                        # 완료된 학습·평가가 없으면 AI 호출 없이 안전한 기본 코멘트
-                        if not has_completed_learning(student):
-                            student["ai_comment"] = NO_DATA_COMMENT
-                            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
-                            no_data += 1
-                            continue
-
                         try:
                             comment, _ = generate_comment(client, student, month_v)
                             student["ai_comment"] = comment
+                            student["ai_comment_status"] = STATUS_GENERATED
                             student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
                             generated += 1
                             hits = find_future_progress_leaks(student, comment)
                             if hits:
                                 leaked.append((student.get("name", "?"), hits))
                         except Exception as e:
+                            # 생성 대상인데 실패 → 조용히 넘기지 않고 오류로 기록
+                            student["ai_comment"] = ""
+                            student["ai_comment_status"] = STATUS_FAILED
+                            student["ai_comment_policy_version"] = AI_COMMENT_POLICY_VERSION
+                            failed_names.append(f"{student.get('code','')} {student.get('name','')}")
                             st.warning(f"코멘트 실패: {student.get('name')} - {e}")
                         progress_bar.progress(
                             0.1 + 0.7 * (i + 1) / max(1, n_total)
@@ -621,9 +645,17 @@ if "merge_records" in st.session_state:
                     with merged_json.open("w", encoding="utf-8") as f:
                         json.dump(data, f, ensure_ascii=False, indent=2)
                     status.success(
-                        f"✅ AI 코멘트 완료 — 생성 {generated}명 / 재사용 {skipped}명 / "
-                        f"평가 자료 부족 {no_data}명"
+                        f"✅ AI 코멘트 생성: {generated}명 (재사용 {skipped}명)\n\n"
+                        f"완료 문항 {COMMENT_QUESTION_THRESHOLD}개 이하로 코멘트 미표시: {below}명\n\n"
+                        f"AI 생성 실패: {len(failed_names)}명"
                     )
+                    if failed_names:
+                        st.error(
+                            f"⚠️ AI 코멘트 생성 실패 학생 {len(failed_names)}명: "
+                            f"{', '.join(failed_names)}\n\n"
+                            "이 학생들은 완료 문항이 충분한데도 코멘트가 만들어지지 않았습니다. "
+                            "가통문에는 코멘트 영역이 비어 있으니 재생성이 필요합니다."
+                        )
                     if leaked:
                         with st.expander(
                             f"⚠️ 코멘트에 향후 진도 표현이 의심되는 학생 ({len(leaked)}명)"
