@@ -31,6 +31,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 sys.path.insert(0, str(Path(__file__).parent))
+from comment_sanitizer import sanitize_ai_comment
 from parse_progress import progress_item_has_content
 
 try:
@@ -581,9 +582,11 @@ def render_student_sheet(wb: Workbook, student: dict, year: int, month: int,
         next_row = render_calendar(ws, next_row, year, month, small=False,
                                     start_col="A", end_col="M")
 
-    # AI 코멘트 (있으면)
+    # AI 코멘트 (있으면) — 최종 방어선: 제목/헤더가 섞여 들어와도 여기서 제거
     if student.get("ai_comment"):
-        next_row = render_ai_comment(ws, next_row, student["ai_comment"])
+        comment = sanitize_ai_comment(student["ai_comment"], student.get("name", ""), month)
+        if comment:
+            next_row = render_ai_comment(ws, next_row, comment)
 
 
 # ---------- 메인 ----------

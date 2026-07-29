@@ -21,6 +21,9 @@ from pathlib import Path
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+sys.path.insert(0, str(Path(__file__).parent))
+from comment_sanitizer import sanitize_ai_comment, sanitize_student_comment
+
 BASE = Path(__file__).parent.parent
 load_dotenv(BASE / ".env")
 
@@ -101,7 +104,18 @@ SYSTEM_PROMPT = """당신은 리바이브수학전문학원의 수학 선생님�
 - 약점 단원 보완은 재시 표현 없이 "꾸준히 보완해 나가겠습니다" /
   "추가 학습으로 다지겠습니다" / "반복 연습으로 채워가겠습니다" 식으로만 표현하세요.
 
+[★★★ 출력 형식 — 반드시 지킬 것 ★★★]
+- 출력에는 **코멘트 본문만** 작성합니다.
+- 제목, 소제목, 학생 이름, 월 표시, Markdown 헤더(#, ##), 번호(1. 2.),
+  글머리표(-, *, •)를 **절대 작성하지 않습니다.**
+- 입력 데이터에 학생 이름과 대상 월이 들어 있어도, 그것을 출력의 머리말로
+  반복하지 않습니다.
+- 금지 예시: "# 3월 학습 코멘트(홍길동)", "## 홍길동 학습 코멘트",
+  "3월 학습 코멘트", "[코멘트]"
+- **첫 문장부터 바로 학습 내용에 대한 완전한 문장으로 시작합니다.**
+
 [피해야 할 것]
+- 제목·머리말 (위 [출력 형식] 참고)
 - "안녕하세요", "어머님께" 같은 인사말
 - 학생 이름을 여러 번 반복
 - "열심히 했습니다" 같은 뻔한 표현
@@ -188,8 +202,12 @@ def format_student_for_prompt(student: dict) -> str:
     return "\n".join(lines)
 
 
-def generate_comment(client: Anthropic, student: dict) -> str:
-    """한 학생의 코멘트 생성."""
+def generate_comment(client: Anthropic, student: dict, month: int | None = None) -> str:
+    """한 학생의 코멘트 생성.
+
+    모델이 프롬프트 규칙을 어기고 제목 줄을 붙이는 경우가 있으므로,
+    저장 직전에 sanitize_ai_comment()로 한 번 더 걸러낸다.
+    """
     user_msg = format_student_for_prompt(student)
 
     resp = client.messages.create(
@@ -204,7 +222,12 @@ def generate_comment(client: Anthropic, student: dict) -> str:
         ],
         messages=[{"role": "user", "content": user_msg}],
     )
-    return resp.content[0].text.strip(), resp.usage
+    raw = resp.content[0].text.strip()
+    cleaned = sanitize_ai_comment(raw, student.get("name", ""), month)
+    if not cleaned:
+        # 제목만 있고 본문이 없는 응답 → 실패 처리 (호출부가 재생성/스킵 판단)
+        raise ValueError("AI 응답에 코멘트 본문이 없습니다 (제목만 반환됨)")
+    return cleaned, resp.usage
 
 
 def main():

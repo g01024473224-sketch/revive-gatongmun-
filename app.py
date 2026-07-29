@@ -562,8 +562,19 @@ if "merge_records" in st.session_state:
                     from generate_comments import generate_comment
                     client = Anthropic()
 
+                    from comment_sanitizer import sanitize_student_comment
+
                     with merged_json.open(encoding="utf-8") as f:
                         data = json.load(f)
+
+                    # 기존 캐시 코멘트에 제목이 섞여 있으면 재사용 직전에 정제
+                    # (코멘트 전문은 로그에 남기지 않음 — 개인정보)
+                    cleaned_names = [
+                        s.get("name", "?") for s in data["students"]
+                        if sanitize_student_comment(s, month_v)
+                    ]
+                    for nm in cleaned_names:
+                        st.caption(f"AI 코멘트 제목 형식 정제: {nm}")
 
                     generated, skipped = 0, 0
                     n_total = len(data["students"])
@@ -577,7 +588,7 @@ if "merge_records" in st.session_state:
                             skipped += 1
                             continue
                         try:
-                            comment, _ = generate_comment(client, student)
+                            comment, _ = generate_comment(client, student, month_v)
                             student["ai_comment"] = comment
                             generated += 1
                         except Exception as e:
