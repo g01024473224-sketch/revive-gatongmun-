@@ -21,8 +21,20 @@ from pathlib import Path
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
-sys.path.insert(0, str(Path(__file__).parent))
-from comment_sanitizer import sanitize_ai_comment, sanitize_student_comment
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from comment_sanitizer import sanitize_ai_comment, sanitize_student_comment  # noqa: E402
+from comment_policy import (  # noqa: E402
+    AI_COMMENT_POLICY_VERSION,
+    COMMENT_QUESTION_THRESHOLD,
+    STATUS_BELOW_THRESHOLD,
+    STATUS_FAILED,
+    STATUS_GENERATED,
+    calculate_completed_question_count,
+    is_ai_comment_eligible,
+)
 
 BASE = Path(__file__).parent.parent
 load_dotenv(BASE / ".env")
@@ -30,24 +42,8 @@ load_dotenv(BASE / ".env")
 MODEL = "claude-sonnet-4-5-20250929"  # 가성비 우수한 Sonnet 최신
 MAX_TOKENS = 700
 
-# AI 코멘트 데이터 정책 버전.
-# 정책이 바뀌면 이 값을 올린다 → 이전 정책으로 만든 캐시 코멘트는 자동 무효화된다.
-#   completed-learning-only-v1        : 매쓰플랫 '완료' 데이터만 사용
-#   completed-learning-min-101-questions-v1 : + 완료 문항 100개 초과 학생만 생성
-AI_COMMENT_POLICY_VERSION = "completed-learning-min-101-questions-v1"
-
-# 코멘트 상태 (정상 미표시 / 오류를 구분하기 위함)
-STATUS_GENERATED = "generated"                    # 생성 성공 → 코멘트 영역 표시
-STATUS_BELOW_THRESHOLD = "below_question_threshold"  # 100문항 이하 → 정상 미표시
-STATUS_FAILED = "failed"                          # 생성 대상인데 실패 → 오류
-
-# 문항 수 기준 판정은 merge_student_data 의 공통 함수를 그대로 쓴다.
-# (API 호출 / 캐시 재사용 / Excel 표시 세 단계가 같은 기준을 쓰도록)
-from merge_student_data import (  # noqa: E402
-    COMMENT_QUESTION_THRESHOLD,
-    calculate_completed_question_count,
-    is_ai_comment_eligible,
-)
+# 정책 상수·판정 함수는 comment_policy 가 단일 소유자다 (위 import 참고).
+# API 호출 / 캐시 재사용 / Excel 표시 세 단계가 모두 같은 기준을 쓴다.
 
 
 def build_completed_learning_context(record: dict) -> dict:

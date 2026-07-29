@@ -30,29 +30,18 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-sys.path.insert(0, str(Path(__file__).parent))
-from comment_sanitizer import sanitize_ai_comment
-from parse_progress import progress_item_has_content
-from merge_student_data import (
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from comment_sanitizer import sanitize_ai_comment  # noqa: E402
+from parse_progress import progress_item_has_content  # noqa: E402
+# 코멘트 표시 판정은 comment_policy 가 단일 소유자 (병합 모듈에 의존하지 않음)
+from comment_policy import (  # noqa: E402
     COMMENT_QUESTION_THRESHOLD,
     calculate_completed_question_count,
+    should_render_ai_comment,
 )
-
-
-def should_render_ai_comment(record: dict) -> bool:
-    """AI 코멘트 섹션을 그릴지 판정.
-
-    완료 문항이 100개 이하면 제목·본문·테두리·병합셀을 **아예 만들지 않는다.**
-    (빈 코멘트 박스가 남지 않도록 — 학부모에겐 처음부터 코멘트 섹션이 없는 문서로 보임)
-
-    구형 레코드(status 없음) 호환: 상태 필드가 없으면 문항 수와 본문 유무로만 판단한다.
-    """
-    if not str(record.get("ai_comment") or "").strip():
-        return False
-    status = record.get("ai_comment_status")
-    if status is not None and status != "generated":
-        return False
-    return calculate_completed_question_count(record) > COMMENT_QUESTION_THRESHOLD
 
 try:
     from holidays_kr import get_kr_holiday_days

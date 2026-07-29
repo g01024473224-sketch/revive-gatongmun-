@@ -26,19 +26,26 @@ import yaml
 from dotenv import load_dotenv
 
 # --- 스크립트 경로 등록 ---
-BASE = Path(__file__).parent
+# ※ Streamlit Cloud(Linux)에서는 현재 작업 디렉터리를 가정할 수 없으므로
+#   반드시 __file__ 기준 **절대경로**로 sys.path를 구성한다.
+BASE = Path(__file__).resolve().parent
 SCRIPTS = BASE / "scripts"
 OUTPUT = BASE / "output"
 UPLOAD = BASE / "_upload"
 OUTPUT.mkdir(exist_ok=True)
 UPLOAD.mkdir(exist_ok=True)
-sys.path.insert(0, str(SCRIPTS))
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
 load_dotenv(BASE / ".env")
 
-# 모듈 import (스크립트 재사용)
+# 모듈 import (스크립트 재사용) — sys.path 등록 이후에만 수행
 from parse_mathflat import parse_mathflat_excel
 from parse_progress import parse_progress_workbook
+from comment_policy import (
+    COMMENT_QUESTION_THRESHOLD,
+    calculate_completed_question_count,
+)
 from merge_student_data import (
     load_mathflat_all,
     load_progress,
@@ -47,8 +54,6 @@ from merge_student_data import (
     active_roster_names,
     filter_records_to_roster,
     normalize_student_name,
-    calculate_completed_question_count,
-    COMMENT_QUESTION_THRESHOLD,
 )
 
 # --- 페이지 설정 ---
