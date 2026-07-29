@@ -12,3 +12,6 @@ config.yaml
 # 샘플 데이터 (개인정보 포함)
 *.pdf
 이상준선생님_*.xlsx
+
+# Claude Code 로컬 세션 파일
+.claude/
