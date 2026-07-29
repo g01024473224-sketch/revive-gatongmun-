@@ -39,7 +39,9 @@ if _holidays is None:
 
 # 국경일이지만 관공서 공휴일(휴무일)이 아닌 항목 → 달력 빨간색 제외.
 # (holidays 라이브러리는 제헌절을 SouthKorea PUBLIC 으로 포함하지만 실제로는 휴무 아님)
-NON_PUBLIC_HOLIDAY_NAMES = {"Constitution Day"}
+# holidays 라이브러리는 로케일/버전에 따라 한국어("제헌절") 또는 영어("Constitution Day")로
+# 이름을 돌려주므로 두 표기를 모두 등록한다.
+NON_PUBLIC_HOLIDAY_NAMES = {"Constitution Day", "제헌절"}
 
 
 def get_kr_holiday_days(year: int, month: int) -> set[int]:
