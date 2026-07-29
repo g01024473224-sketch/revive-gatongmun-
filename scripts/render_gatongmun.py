@@ -30,6 +30,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+sys.path.insert(0, str(Path(__file__).parent))
+from parse_progress import progress_item_has_content
+
 try:
     from holidays_kr import get_kr_holiday_days
 except Exception:  # 헬퍼/라이브러리 미존재 시에도 렌더링은 계속 (공휴일 색상만 생략)
@@ -207,81 +210,130 @@ def render_notice(ws: Worksheet, start_row: int, notice_text: str) -> int:
 
 
 # ---------- 섹션: 수업 계획 ----------
+def _role_has_content(item: dict) -> bool:
+    """진도 항목 유효성 — 파싱·병합 단계와 **같은 기준**을 쓴다."""
+    return progress_item_has_content(item)
+
+
+def _role_display_name(item: dict) -> str:
+    """표시용 역할명. 같은 역할이 둘 이상이면 번호를 붙여 구분한다 (본행 / 본행2)."""
+    role = str(item.get("role", "") or "")
+    idx = item.get("role_index", 1) or 1
+    if idx > 1 and not role[-1:].isdigit():
+        return f"{role}{idx}"
+    return role
+
+
+def _split_col_range(first_idx: int, last_idx: int, n: int) -> list[tuple[str, str]]:
+    """[first_idx, last_idx] 컬럼 구간을 n개로 균등 분할 → [(시작문자, 끝문자), ...]."""
+    total = last_idx - first_idx + 1
+    n = max(1, min(n, total))
+    base, extra = divmod(total, n)
+    out, cur = [], first_idx
+    for i in range(n):
+        w = base + (1 if i < extra else 0)
+        out.append((get_column_letter(cur), get_column_letter(cur + w - 1)))
+        cur += w
+    return out
+
+
+def _role_ranges_for(n_roles: int, full_width: bool) -> list[tuple[str, str]]:
+    """역할 개수에 맞는 컬럼 구간. 기존 1~2개 디자인은 그대로 유지하고 3개 이상만 균등 분할.
+
+    ※ 이전에는 3개 이상일 때 고정 3구간 리스트를 zip()으로 잘라 써서
+      4번째 역할이 조용히 사라지고, 좁은 폭 3번째 구간이 여백 컬럼(F, 1.75폭)에
+      들어가 사실상 보이지 않았다. 이제 항상 n_roles개 구간을 반환한다.
+    """
+    if full_width:
+        if n_roles == 1:
+            return [("B", "M")]
+        if n_roles == 2:
+            return [("B", "G"), ("H", "M")]
+        return _split_col_range(2, 13, n_roles)      # B..M
+    if n_roles == 1:
+        return [("B", "E")]
+    if n_roles == 2:
+        return [("B", "C"), ("D", "E")]
+    return _split_col_range(2, 5, n_roles)           # B..E (여백 컬럼 F 침범 금지)
+
+
+def _schedule_capacity(full_width: bool) -> int:
+    """한 그룹에 나란히 표시할 수 있는 최대 역할 수 (컬럼 수 상한)."""
+    return 12 if full_width else 4
+
+
 def render_schedule(ws: Worksheet, start_row: int, student: dict,
                     full_width: bool = False) -> int:
     """
     수업 계획 표 렌더링.
     full_width=False: A-E (평가 있음 → 우측에 달력)
     full_width=True:  A-M (평가 없음 → 폭 전체 사용)
+
+    ★ 본행·선행 등 모든 진도 항목이 빠짐없이 표시되어야 한다.
+      컬럼 수를 넘는 경우 아래에 그룹을 이어서 추가로 렌더링한다.
     """
     prog = student.get("progress")
     if not prog:
         return start_row
 
-    roles = prog["roles"]
-    n_roles = len(roles)
+    all_roles = [x for x in (prog.get("roles") or []) if _role_has_content(x)]
+    if not all_roles:
+        return start_row
 
-    # 컬럼 매핑 결정
-    if full_width:
-        # 전체 폭: A=라벨, B-E = role1, F = spacer, G-I = role2 (2 roles 기준), 없으면 B-M = role1
-        label_col = "A"
-        if n_roles == 1:
-            role_ranges = [("B", "M")]  # role1이 B-M 전체
-        elif n_roles == 2:
-            role_ranges = [("B", "G"), ("H", "M")]  # 2분할
-        else:
-            # 3 roles이상 — 균등 분할
-            role_ranges = [("B", "E"), ("F", "I"), ("J", "M")][:n_roles]
-    else:
-        # 좁은 폭 (A-E):
-        label_col = "A"
-        if n_roles == 1:
-            role_ranges = [("B", "E")]
-        elif n_roles == 2:
-            role_ranges = [("B", "C"), ("D", "E")]
-        else:
-            role_ranges = [("B", "C"), ("D", "E"), ("F", "F")][:n_roles]  # 특수 케이스
+    # 표시 순서: 본행 → 본행2 → 선행 → 선행2 → 기타
+    def _order(item):
+        role = str(item.get("role", ""))
+        head = 0 if role.startswith("본행") else 1 if role.startswith("선행") else 2
+        return (head, item.get("role_index", 1), role)
+
+    all_roles = sorted(all_roles, key=_order)
+
+    label_col = "A"
+    cap = _schedule_capacity(full_width)
+    chunks = [all_roles[i:i + cap] for i in range(0, len(all_roles), cap)]
 
     r = start_row
+    for gi, roles in enumerate(chunks):
+        role_ranges = _role_ranges_for(len(roles), full_width)
 
-    # 섹션 제목 행
-    title_range = f"{label_col}{r}:{role_ranges[-1][1]}{r}"
-    ws.row_dimensions[r].height = ROW_H_STANDARD
-    merge(ws, title_range, f"{prog['month']}월 수업 계획",
-          font=SECTION_TITLE_FONT, fill=NAVY_FILL)
-    r += 1
-
-    # 역할 라벨 행 (본행/선행)
-    ws.row_dimensions[r].height = ROW_H_STANDARD
-    set_cell(ws, f"{label_col}{r}", "", fill=LIGHT_FILL)
-    for role, (cs, ce) in zip(roles, role_ranges):
-        merge(ws, f"{cs}{r}:{ce}{r}", role["role"], font=ROLE_HEADER_FONT, fill=LIGHT_FILL)
-    r += 1
-
-    # 교재 행
-    ws.row_dimensions[r].height = ROW_H_STANDARD
-    set_cell(ws, f"{label_col}{r}", "교재", font=ROLE_HEADER_FONT, fill=LIGHT_FILL)
-    for role, (cs, ce) in zip(roles, role_ranges):
-        merge(ws, f"{cs}{r}:{ce}{r}", role.get("교재", ""), font=TEXTBOOK_FONT)
-    r += 1
-
-    # 주차별 (JSON 키 정규화)
-    for role in roles:
-        raw = role.get("주차별", {})
-        role["주차별"] = {int(k): v for k, v in raw.items()}
-
-    max_weeks = max((max(role["주차별"].keys()) if role["주차별"] else 0) for role in roles)
-
-    for wk in range(1, max_weeks + 1):
+        # 섹션 제목 행 (첫 그룹만 제목, 이후 그룹은 '(계속)')
+        title = f"{prog['month']}월 수업 계획" + ("" if gi == 0 else " (계속)")
         ws.row_dimensions[r].height = ROW_H_STANDARD
-        set_cell(ws, f"{label_col}{r}", f"{wk}주차",
-                 font=WEEK_LABEL_FONT, fill=LIGHT_FILL)
-        for role, (cs, ce) in zip(roles, role_ranges):
-            val = role["주차별"].get(wk, "")
-            if isinstance(val, str):
-                val = _normalize_month_format(val)
-            merge(ws, f"{cs}{r}:{ce}{r}", val, font=CELL_FONT)
+        merge(ws, f"{label_col}{r}:{role_ranges[-1][1]}{r}", title,
+              font=SECTION_TITLE_FONT, fill=NAVY_FILL)
         r += 1
+
+        # 역할 라벨 행 (본행/선행)
+        ws.row_dimensions[r].height = ROW_H_STANDARD
+        set_cell(ws, f"{label_col}{r}", "", fill=LIGHT_FILL)
+        for role, (cs, ce) in zip(roles, role_ranges):
+            merge(ws, f"{cs}{r}:{ce}{r}", _role_display_name(role),
+                  font=ROLE_HEADER_FONT, fill=LIGHT_FILL)
+        r += 1
+
+        # 교재 행
+        ws.row_dimensions[r].height = ROW_H_STANDARD
+        set_cell(ws, f"{label_col}{r}", "교재", font=ROLE_HEADER_FONT, fill=LIGHT_FILL)
+        for role, (cs, ce) in zip(roles, role_ranges):
+            merge(ws, f"{cs}{r}:{ce}{r}", role.get("교재", "") or "", font=TEXTBOOK_FONT)
+        r += 1
+
+        # 주차별 (JSON 키 정규화)
+        for role in roles:
+            role["주차별"] = {int(k): v for k, v in (role.get("주차별") or {}).items()}
+
+        max_weeks = max((max(role["주차별"].keys()) if role["주차별"] else 0) for role in roles)
+
+        for wk in range(1, max_weeks + 1):
+            ws.row_dimensions[r].height = ROW_H_STANDARD
+            set_cell(ws, f"{label_col}{r}", f"{wk}주차",
+                     font=WEEK_LABEL_FONT, fill=LIGHT_FILL)
+            for role, (cs, ce) in zip(roles, role_ranges):
+                val = role["주차별"].get(wk, "")
+                if isinstance(val, str):
+                    val = _normalize_month_format(val)
+                merge(ws, f"{cs}{r}:{ce}{r}", val, font=CELL_FONT)
+            r += 1
 
     return r + 1  # 여백 1행
 

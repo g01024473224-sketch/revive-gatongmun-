@@ -17,6 +17,19 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent))
+from parse_progress import progress_item_has_content
+
+
+def progress_has_content(progress: dict | None) -> bool:
+    """진도 블록에 실제 내용이 있는지 (파싱·병합·렌더링 공통 기준).
+
+    교재명 또는 주차 내용이 하나라도 있으면 True. 역할 라벨만 있으면 False.
+    """
+    if not progress:
+        return False
+    return any(progress_item_has_content(item) for item in (progress.get("roles") or []))
+
 DEFAULT_AVG_FALLBACK = 75.0  # 반 평균 계산 불가 시 기본값
 MAX_DISPLAYED_AVG = 85.0  # 90% 이상이면 이 값으로 고정 (원장님 요청)
 
@@ -398,6 +411,12 @@ def _build_record(
     # (2) done: 매쓰플랫에 시험 대비 흔적 → 이미 진행 ("~했습니다")
     test_prep_done = detect_test_prep_done(evals.get("all_activities", []))
 
+    # 진도 파싱 경고를 개발 확인용으로 전달 (학부모 출력 X)
+    if progress and progress.get("parse_warnings"):
+        dev_warnings = list(dev_warnings) + [
+            f"진도 파싱: {w}" for w in progress["parse_warnings"]
+        ]
+
     return {
         "code": code,
         "name": name,
@@ -414,7 +433,8 @@ def _build_record(
         "warnings": [],            # 학부모 출력용 경고 (현재 사용 안 함)
         "dev_warnings": dev_warnings,  # 개발 확인용 (렌더링 X)
         "has_evaluations": bool(weekly or unit),
-        "has_progress": progress is not None,
+        # 진도 '존재'가 아니라 진도 '내용'이 있는지로 판정 (렌더러와 동일 기준)
+        "has_progress": progress_has_content(progress),
     }
 
 

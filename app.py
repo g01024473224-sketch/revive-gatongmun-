@@ -194,6 +194,29 @@ def _stu_key(record: dict) -> str:
     )
 
 
+def _progress_summary(record: dict) -> str:
+    """진도 인식 상태 한 줄 요약 — 교사가 생성 전에 오류를 발견하기 위한 정보."""
+    prog = record.get("progress") or {}
+    roles = prog.get("roles") or []
+    has_main = any(str(x.get("role", "")).startswith("본행") for x in roles)
+    has_ahead = any(str(x.get("role", "")).startswith("선행") for x in roles)
+    n_books = sum(1 for x in roles if str(x.get("교재") or "").strip())
+    n_weeks = sum(len(x.get("주차별") or {}) for x in roles)
+    src = record.get("progress_source")
+    src_txt = "개인 진도" if src == "self" else (f"{src} 공유 반" if src else "진도 없음")
+    return (
+        f"본행 {'O' if has_main else 'X'} | 선행 {'O' if has_ahead else 'X'} | "
+        f"교재 {n_books}개 | 주차 {n_weeks}개 | {src_txt}"
+    )
+
+
+def _progress_needs_review(record: dict) -> bool:
+    """진도 인식 확인이 필요한 학생인지 판정."""
+    if not record.get("has_progress"):
+        return True
+    return any("진도 파싱" in w for w in (record.get("dev_warnings") or []))
+
+
 def _clear_student_selection() -> None:
     """기존 학생 선택 상태 모두 제거."""
     for k in list(st.session_state.keys()):
@@ -396,10 +419,31 @@ if "merge_records" in st.session_state:
                     badge = "⚠️ 평가X 진도O (평가 없이 진도만 — 레이아웃 B)"
                 else:
                     badge = "❌ 데이터 없음"
-                if m.get("warnings") or m.get("dev_warnings"):
-                    badge += "  ⚑ 경고"
-                label = f"{m['code']}  {m['name']}  —  {badge}"
+                label = f"{m['code']}  {m['name']}  —  {badge}  |  {_progress_summary(m)}"
                 st.checkbox(label, key=_stu_key(m))
+
+    # ---- 진도계획표 인식 확인이 필요한 학생 ----
+    suspicious = [r for r in records if _progress_needs_review(r)]
+    if suspicious:
+        with st.expander(
+            f"⚠️ 진도계획표 인식 확인이 필요한 학생 ({len(suspicious)}명)",
+            expanded=False,
+        ):
+            st.caption(
+                "아래 학생은 진도가 비어 있거나, 역할(본행/선행) 라벨을 인식하지 못해 "
+                "위치로 추정한 경우입니다. 진도계획표의 '본행/선행' 라벨과 "
+                "교재·주차 칸을 확인해주세요."
+            )
+            st.table([
+                {
+                    "학생": f"{r['code']} {r['name']}",
+                    "진도 인식": _progress_summary(r),
+                    "확인 사유": " / ".join(
+                        w.replace("진도 파싱: ", "") for w in (r.get("dev_warnings") or [])
+                    ) or ("진도 데이터 없음" if not r["has_progress"] else "-"),
+                }
+                for r in suspicious
+            ])
 
     # ---- 제외 학생 안내 (확인용 — 생성 대상 아님) ----
     excluded_students = st.session_state.get("excluded_students", [])
