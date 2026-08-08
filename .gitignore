@@ -15,3 +15,9 @@ config.yaml
 
 # Claude Code 로컬 세션 파일
 .claude/
+
+# 진단 스크립트 임시 산출물
+.diagnostics_tmp/
+
+# 로컬 Windows 편의 실행 파일 (공식 실행 방법은 Streamlit Cloud)
+가통문_실행.bat
