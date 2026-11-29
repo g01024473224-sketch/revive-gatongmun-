@@ -69,11 +69,9 @@ st.set_page_config(
 config: dict | None = None
 config_path = BASE / "config.yaml"
 if "auth" in st.secrets:
-    # Streamlit Cloud Secrets에서 직접 읽기 (TOML 형식)
-    config = {
-        "credentials": dict(st.secrets["auth"]["credentials"]),
-        "cookie": dict(st.secrets["auth"]["cookie"]),
-    }
+    # Authenticator updates per-user login state inside the nested credentials.
+    # Copy the whole auth section so those writes never target read-only Secrets.
+    config = st.secrets["auth"].to_dict()
 elif config_path.exists():
     with config_path.open(encoding="utf-8") as f:
         config = yaml.safe_load(f)
