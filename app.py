@@ -42,6 +42,7 @@ load_dotenv(BASE / ".env")
 # 모듈 import (스크립트 재사용) — sys.path 등록 이후에만 수행
 from parse_mathflat import parse_mathflat_excel
 from parse_progress import parse_progress_workbook
+from office_sso import office_sign_in
 from comment_policy import (
     COMMENT_QUESTION_THRESHOLD,
     calculate_completed_question_count,
@@ -63,49 +64,53 @@ st.set_page_config(
     layout="wide",
 )
 
-# --- 로그인 인증 ---
-# 우선순위: st.secrets["auth"] (Streamlit Cloud) > config.yaml (로컬)
-# config.yaml은 .gitignore되어 있으므로 GitHub/배포 환경에는 없을 수 있음.
-config: dict | None = None
-config_path = BASE / "config.yaml"
-if "auth" in st.secrets:
-    # Authenticator updates per-user login state inside the nested credentials.
-    # Copy the whole auth section so those writes never target read-only Secrets.
-    config = st.secrets["auth"].to_dict()
-elif config_path.exists():
-    with config_path.open(encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-else:
-    st.error(
-        "❌ 인증 설정이 없습니다. "
-        "로컬 실행 시 `config.yaml`을 두거나, Streamlit Cloud에서는 "
-        "Settings → Secrets에 [auth] 섹션을 추가하세요."
+def standalone_sign_in():
+    config_path = BASE / "config.yaml"
+    if "auth" in st.secrets:
+        # Authenticator updates nested credentials, so give it a mutable copy.
+        config = st.secrets["auth"].to_dict()
+    elif config_path.exists():
+        with config_path.open(encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+    else:
+        st.error(
+            "❌ 인증 설정이 없습니다. "
+            "로컬 실행 시 `config.yaml`을 두거나, Streamlit Cloud에서는 "
+            "Settings → Secrets에 [auth] 섹션을 추가하세요."
+        )
+        st.stop()
+
+    authenticator = stauth.Authenticate(
+        config["credentials"],
+        config["cookie"]["name"],
+        config["cookie"]["key"],
+        config["cookie"]["expiry_days"],
     )
-    st.stop()
+    authenticator.login()
 
-authenticator = stauth.Authenticate(
-    config["credentials"],
-    config["cookie"]["name"],
-    config["cookie"]["key"],
-    config["cookie"]["expiry_days"],
-)
+    status = st.session_state.get("authentication_status")
+    if status is None:
+        st.info("🔐 로그인이 필요합니다. 아이디와 비밀번호를 입력하세요.")
+        st.stop()
+    if status is not True:
+        st.error("❌ 아이디 또는 비밀번호가 올바르지 않습니다.")
+        st.stop()
+    return authenticator
 
-authenticator.login()
 
-if st.session_state.get("authentication_status") is None:
-    st.info("🔐 로그인이 필요합니다. 아이디와 비밀번호를 입력하세요.")
-    st.stop()
-elif st.session_state.get("authentication_status") is False:
-    st.error("❌ 아이디 또는 비밀번호가 올바르지 않습니다.")
-    st.stop()
+office_subject = office_sign_in()
+authenticator = None if office_subject else standalone_sign_in()
 
 # --- 로그인 성공 후 ---
 # --- 사이드바: 기본 정보 ---
 st.sidebar.title("📝 리바이브 가통문")
 st.sidebar.markdown("매쓰플랫 + 진도계획표 → AI 코멘트 → 가통문 xlsx")
 st.sidebar.divider()
-st.sidebar.write(f"👤 {st.session_state.get('name', '')} 님")
-authenticator.logout("로그아웃", "sidebar")
+if authenticator:
+    st.sidebar.write(f"👤 {st.session_state.get('name', '')} 님")
+    authenticator.logout("로그아웃", "sidebar")
+else:
+    st.sidebar.caption("REVIVE AI OFFICE 계정으로 연결됨")
 st.sidebar.divider()
 
 st.sidebar.subheader("📅 대상 월")

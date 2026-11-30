@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>REVIVE AI OFFICE 로그인 연결</title></head>
+<body>
+<script>
+const streamlitOrigin = window.location.origin;
+const streamlit = (type, fields) => window.parent.postMessage(
+  {isStreamlitMessage: true, type: 'streamlit:' + type, ...fields}, streamlitOrigin
+);
+let officeOrigin;
+let pendingChallenge;
+const ancestors = new Set();
+for (let ancestor = window.parent; ancestor !== window; ancestor = ancestor.parent) {
+  ancestors.add(ancestor);
+  if (ancestor === ancestor.parent) break;
+}
+
+function notifyOffice(message) {
+  for (const ancestor of ancestors) ancestor.postMessage(message, officeOrigin);
+}
+
+window.addEventListener('message', event => {
+  const data = event.data;
+  if (event.source === window.parent && event.origin === streamlitOrigin && data?.type === 'streamlit:render') {
+    officeOrigin = data.args.office_origin;
+    if (data.args.authenticated) {
+      notifyOffice({type: 'revive:generator-authenticated'});
+    } else if (data.args.challenge && data.args.challenge !== pendingChallenge) {
+      pendingChallenge = data.args.challenge;
+      notifyOffice({type: 'revive:generator-challenge', nonce: pendingChallenge});
+    }
+    return;
+  }
+  if (event.origin !== officeOrigin || !ancestors.has(event.source) ||
+      data?.type !== 'revive:generator-token' || !pendingChallenge ||
+      data.nonce !== pendingChallenge || typeof data.token !== 'string') return;
+
+  pendingChallenge = null;
+  streamlit('setComponentValue', {value: data.token, dataType: 'json'});
+});
+streamlit('componentReady', {apiVersion: 1});
+streamlit('setFrameHeight', {height: 0});
+</script>
+</body>
+</html>
