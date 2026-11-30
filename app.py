@@ -42,6 +42,7 @@ load_dotenv(BASE / ".env")
 # 모듈 import (스크립트 재사용) — sys.path 등록 이후에만 수행
 from parse_mathflat import parse_mathflat_excel
 from parse_progress import parse_progress_workbook
+from office_excel_upload import office_excel_upload
 from office_sso import office_sign_in
 from comment_policy import (
     COMMENT_QUESTION_THRESHOLD,
@@ -135,11 +136,14 @@ st.caption(
     "매쓰플랫에서 다운로드한 학년별 학습지 학습내역 Excel 파일을 모두 업로드하세요. "
     "파일명 예시: `이상준선생님_중1_2026년 03월_학습지 학습내역.xlsx`"
 )
-uploaded_files = st.file_uploader(
-    "Excel 파일 (여러 개 선택 가능)",
-    type=["xlsx"],
-    accept_multiple_files=True,
-)
+if office_subject:
+    uploaded_files = office_excel_upload(
+        "Excel 파일 (여러 개 선택 가능)", key="office_mathflat", multiple=True
+    )
+else:
+    uploaded_files = st.file_uploader(
+        "Excel 파일 (여러 개 선택 가능)", type=["xlsx"], accept_multiple_files=True
+    )
 
 # ---------- STEP 2: 진도계획표 ----------
 st.header("2️⃣ 진도계획표 (Google Sheet)")
@@ -157,6 +161,8 @@ if progress_source == "공개 URL에서 자동 다운로드":
         value="https://docs.google.com/spreadsheets/d/13byzXWxaPeqqoVfrINvurKxq1GehXhXp_Q643M-muWA/edit",
         help="시트가 '링크가 있는 모든 사용자' 또는 공개 권한이어야 함",
     )
+elif office_subject:
+    progress_file = office_excel_upload("진도계획표 xlsx", key="office_progress")
 else:
     progress_file = st.file_uploader("진도계획표 xlsx", type=["xlsx"], key="progress_file")
 

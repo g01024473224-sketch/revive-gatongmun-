@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>엑셀 파일 선택</title>
+  <style>
+    body { margin: 0; font: 16px system-ui, sans-serif; color: #1f2937; }
+    section { background: #f4f6f8; border: 1px solid #d6dde2; border-radius: 10px; padding: 12px; }
+    label { display: block; margin-bottom: 8px; }
+    input { max-width: 100%; font: inherit; }
+    ul { list-style: none; padding: 0; margin: 6px 0 0; }
+    li { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+    li span { overflow-wrap: anywhere; }
+    button { flex: none; min-height: 34px; font: inherit; }
+    #status { margin: 6px 0 0; font-size: 14px; overflow-wrap: anywhere; }
+    [data-error] { color: #9e3030; }
+  </style>
+</head>
+<body>
+  <section>
+    <label id="label" for="files"></label>
+    <input id="files" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled>
+    <ul id="uploaded" aria-label="업로드된 파일"></ul>
+    <p id="status" role="status"></p>
+  </section>
+  <script>
+    const origin = window.location.origin;
+    const picker = document.querySelector('#files');
+    const uploaded = document.querySelector('#uploaded');
+    const status = document.querySelector('#status');
+    const send = (type, fields) => window.parent.postMessage(
+      {isStreamlitMessage: true, type: 'streamlit:' + type, ...fields}, origin
+    );
+    let args, transfer, busy = false, counter = 0;
+    const instance = Date.now().toString(36) + Math.random().toString(36).slice(2);
+
+    function showStatus(message, error = false) {
+      status.textContent = message;
+      status.toggleAttribute('data-error', error);
+    }
+    function renderFiles() {
+      picker.disabled = busy || !args;
+      uploaded.replaceChildren(...(args?.files || []).map(name => {
+        const item = document.createElement('li');
+        const file = document.createElement('span');
+        file.textContent = name;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '삭제';
+        remove.setAttribute('aria-label', name + ' 삭제');
+        remove.disabled = busy;
+        remove.onclick = () => processTransfer(() => sendPacket({action: 'remove', name}));
+        item.append(file, remove);
+        return item;
+      }));
+    }
+    function sendPacket(fields) {
+      const id = instance + '-' + (++counter);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          transfer = null;
+          reject(new Error('전송 응답이 없습니다. 파일을 다시 선택해 주세요.'));
+        }, 30000);
+        transfer = {id, timer, resolve, reject};
+        send('setComponentValue', {value: {id, ...fields}, dataType: 'json'});
+      });
+    }
+    function readChunk(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+        reader.onerror = () => reject(new Error('이 파일을 읽을 수 없습니다. 파일 앱에서 다시 선택해 주세요.'));
+        reader.readAsDataURL(blob);
+      });
+    }
+    async function processTransfer(work) {
+      busy = true;
+      renderFiles();
+      try {
+        await work();
+        showStatus('');
+      } catch (error) {
+        showStatus(error.message, true);
+      } finally {
+        busy = false;
+        renderFiles();
+      }
+    }
+    picker.addEventListener('change', () => {
+      const files = Array.from(picker.files);
+      picker.value = '';
+      if (!files.length) return;
+      processTransfer(async () => {
+        for (const file of files) {
+          if (!/\.xlsx$/i.test(file.name)) throw new Error('엑셀 .xlsx 파일을 선택해 주세요.');
+          if (!file.size || file.size > args.limit) throw new Error('파일은 한 개당 50MB까지 올릴 수 있습니다.');
+          showStatus(file.name + ' 전송 중…');
+          await sendPacket({action: 'start', name: file.name, size: file.size});
+          for (let offset = 0; offset < file.size; offset += args.chunk_size) {
+            const data = await readChunk(file.slice(offset, offset + args.chunk_size));
+            await sendPacket({action: 'chunk', data});
+          }
+          await sendPacket({action: 'finish'});
+        }
+      });
+    });
+    window.addEventListener('message', event => {
+      if (event.source !== window.parent || event.origin !== origin ||
+          event.data?.type !== 'streamlit:render') return;
+      args = event.data.args;
+      document.querySelector('#label').textContent = args.label;
+      picker.multiple = args.multiple;
+      renderFiles();
+      if (transfer && args.ack?.id === transfer.id) {
+        const reply = transfer;
+        transfer = null;
+        clearTimeout(reply.timer);
+        if (args.ack.error) reply.reject(new Error(args.ack.error));
+        else reply.resolve();
+      }
+    });
+    send('componentReady', {apiVersion: 1});
+    new ResizeObserver(() => send('setFrameHeight', {height: document.body.scrollHeight + 2}))
+      .observe(document.querySelector('section'));
+  </script>
+</body>
+</html>
