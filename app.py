@@ -845,4 +845,4 @@ elif _is_windows:
 
 # --- 푸터 ---
 st.divider()
-st.caption("리바이브수학전문학원 | Made with Claude Sonnet 4.5 + Streamlit")
+st.caption("리바이브수학전문학원 | Made with Claude Sonnet 5.5 + Streamlit")

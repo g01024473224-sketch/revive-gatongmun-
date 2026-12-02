@@ -105,17 +105,23 @@ def test_18c_missing_comment_is_noop():
 
 # ===================== 테스트 19: 새 응답 저장 직전 정제 =====================
 
-def test_19_generate_comment_sanitizes_response(monkeypatch):
+def test_19_generate_comment_sanitizes_response():
     import generate_comments as G
 
     class _Resp:
-        content = [type("C", (), {"text": f"# 3월 학습 코멘트(송지후)\n\n{BODY}"})()]
+        content = [
+            type("Thinking", (), {"type": "thinking"})(),
+            type("Text", (), {"type": "text", "text": "# 3월 학습 코멘트(송지후)"})(),
+            type("Text", (), {"type": "text", "text": BODY})(),
+        ]
         usage = None
 
     class _Client:
         class messages:
             @staticmethod
             def create(**kw):
+                assert kw["model"] == "claude-sonnet-5-5"
+                assert kw["thinking"] == {"type": "between_tools"}
                 return _Resp()
 
     out, _ = G.generate_comment(_Client(), {"name": "송지후", "code": "중3S4",
@@ -127,7 +133,7 @@ def test_19b_title_only_response_raises():
     import generate_comments as G
 
     class _Resp:
-        content = [type("C", (), {"text": "# 3월 학습 코멘트(송지후)"})()]
+        content = [type("Text", (), {"type": "text", "text": "# 3월 학습 코멘트(송지후)"})()]
         usage = None
 
     class _Client:

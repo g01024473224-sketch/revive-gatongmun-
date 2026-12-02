@@ -5,9 +5,9 @@
 - 출력: merged_YYYY_MM.json (ai_comment 필드 추가)
 
 특징:
-- Claude Sonnet 4.6 사용 (가성비 우수)
-- Prompt caching으로 시스템 프롬프트 재사용 (비용 90% 절감)
-- 재시 이력, 점수, 진도 정보를 종합한 3~4문장 코멘트
+- Claude Sonnet 5.5 사용
+- Prompt caching으로 시스템 프롬프트 재사용
+- 완료된 학습 데이터를 바탕으로 5~7문장 코멘트 생성
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from anthropic import Anthropic
+from anthropic.types import Usage
 from dotenv import load_dotenv
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -39,7 +40,7 @@ from comment_policy import (  # noqa: E402
 BASE = Path(__file__).parent.parent
 load_dotenv(BASE / ".env")
 
-MODEL = "claude-sonnet-4-5-20250929"  # 가성비 우수한 Sonnet 최신
+MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 700
 
 # 정책 상수·판정 함수는 comment_policy 가 단일 소유자다 (위 import 참고).
@@ -330,7 +331,7 @@ def find_future_progress_leaks(record: dict, comment: str) -> list[str]:
     return sorted(c for c in _leak_candidates(record) if c in comment)
 
 
-def generate_comment(client: Anthropic, student: dict, month: int | None = None) -> str:
+def generate_comment(client: Anthropic, student: dict, month: int | None = None) -> tuple[str, Usage]:
     """한 학생의 코멘트 생성.
 
     ★ 입력은 build_completed_learning_context()로 걸러진 **완료 학습 데이터만** 사용한다.
@@ -342,6 +343,8 @@ def generate_comment(client: Anthropic, student: dict, month: int | None = None)
     resp = client.messages.create(
         model=MODEL,
         max_tokens=MAX_TOKENS,
+        thinking={"type": "between_tools"},
+        output_config={"effort": "low"},
         system=[
             {
                 "type": "text",
@@ -351,11 +354,10 @@ def generate_comment(client: Anthropic, student: dict, month: int | None = None)
         ],
         messages=[{"role": "user", "content": user_msg}],
     )
-    raw = resp.content[0].text.strip()
+    raw = "\n".join(block.text for block in resp.content if block.type == "text").strip()
     cleaned = sanitize_ai_comment(raw, student.get("name", ""), month)
     if not cleaned:
-        # 제목만 있고 본문이 없는 응답 → 실패 처리 (호출부가 재생성/스킵 판단)
-        raise ValueError("AI 응답에 코멘트 본문이 없습니다 (제목만 반환됨)")
+        raise ValueError("AI 응답에 코멘트 본문이 없습니다.")
     return cleaned, resp.usage
 
 
