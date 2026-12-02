@@ -3,6 +3,7 @@
 <head><meta charset="utf-8"><title>REVIVE AI OFFICE 로그인 연결</title></head>
 <body>
 <script>
+document.documentElement.dataset.officeConnection = 'waiting';
 const streamlitOrigin = window.location.origin;
 const streamlit = (type, fields) => window.parent.postMessage(
   {isStreamlitMessage: true, type: 'streamlit:' + type, ...fields}, streamlitOrigin
@@ -25,6 +26,8 @@ window.addEventListener('message', event => {
   const data = event.data;
   if (event.source === window.parent && event.origin === streamlitOrigin && data?.type === 'streamlit:render') {
     officeOrigins = Array.isArray(data.args.office_origins) ? data.args.office_origins : [data.args.office_origin];
+    document.documentElement.dataset.officeConnection = data.args.authenticated ? 'authenticated' :
+      data.args.challenge ? 'challenge-' + officeOrigins.filter(Boolean).length : 'no-challenge';
     if (data.args.authenticated) {
       notifyOffice({type: 'revive:generator-authenticated'});
     } else if (data.args.challenge && data.args.challenge !== pendingChallenge) {
@@ -38,6 +41,7 @@ window.addEventListener('message', event => {
       data.nonce !== pendingChallenge || typeof data.token !== 'string') return;
 
   pendingChallenge = null;
+  document.documentElement.dataset.officeConnection = 'token-received';
   streamlit('setComponentValue', {value: data.token, dataType: 'json'});
 });
 streamlit('componentReady', {apiVersion: 1});
