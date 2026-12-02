@@ -7,7 +7,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 from streamlit_authenticator import Hasher
 
-import office_sso
+import office_identity as office_sso
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
 

@@ -43,7 +43,7 @@ load_dotenv(BASE / ".env")
 from parse_mathflat import parse_mathflat_excel
 from parse_progress import parse_progress_workbook
 from office_excel_upload import office_excel_upload
-from office_sso import office_sign_in
+from office_identity import office_sign_in
 from comment_policy import (
     COMMENT_QUESTION_THRESHOLD,
     calculate_completed_question_count,
