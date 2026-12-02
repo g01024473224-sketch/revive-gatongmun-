@@ -3,6 +3,7 @@ import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import jwt
+import pytest
 from streamlit.testing.v1 import AppTest
 from streamlit_authenticator import Hasher
 
@@ -40,15 +41,19 @@ def test_first_login_with_streamlit_secrets():
     assert any("가통문 자동 생성기" in title.value for title in app.title)
 
 
-def test_office_login_opens_generator_without_the_generator_account(monkeypatch):
+@pytest.mark.parametrize("origin, key_name", [
+    (office_sso.OFFICE_ORIGIN, "OFFICE_PUBLIC_KEY"),
+    (office_sso.CLOUDFLARE_OFFICE_ORIGIN, "CLOUDFLARE_OFFICE_PUBLIC_KEY"),
+])
+def test_office_login_opens_generator_without_the_generator_account(monkeypatch, origin, key_name):
     signing_key = Ed25519PrivateKey.generate()
-    monkeypatch.setattr(office_sso, "OFFICE_PUBLIC_KEY", signing_key.public_key())
+    monkeypatch.setattr(office_sso, key_name, signing_key.public_key())
 
-    def signed_token(challenge, expiry):
+    def signed_token(challenge, expiry, issuer=origin):
         now = int(time.time())
         return jwt.encode(
             {
-                "iss": office_sso.OFFICE_ORIGIN,
+                "iss": issuer,
                 "aud": office_sso.GENERATOR_ORIGIN,
                 "sub": "test-office-user",
                 "nonce": challenge,
@@ -62,6 +67,9 @@ def test_office_login_opens_generator_without_the_generator_account(monkeypatch)
     future = int(time.time()) + 60
     assert office_sso.verified_office_subject(signed_token("other-session", future), "this-session") is None
     assert office_sso.verified_office_subject(signed_token("this-session", 0), "this-session") is None
+    assert office_sso.verified_office_subject(signed_token("this-session", future, "https://untrusted.example"), "this-session") is None
+    other = next(issuer for issuer in office_sso.office_keys() if issuer != origin)
+    assert office_sso.verified_office_subject(signed_token("this-session", future, other), "this-session") is None
 
     def test_bridge(challenge, authenticated, **_):
         return None if authenticated else signed_token(challenge, future)

@@ -7,7 +7,7 @@ const streamlitOrigin = window.location.origin;
 const streamlit = (type, fields) => window.parent.postMessage(
   {isStreamlitMessage: true, type: 'streamlit:' + type, ...fields}, streamlitOrigin
 );
-let officeOrigin;
+let officeOrigins = [];
 let pendingChallenge;
 const ancestors = new Set();
 for (let ancestor = window.parent; ancestor !== window; ancestor = ancestor.parent) {
@@ -16,13 +16,15 @@ for (let ancestor = window.parent; ancestor !== window; ancestor = ancestor.pare
 }
 
 function notifyOffice(message) {
-  for (const ancestor of ancestors) ancestor.postMessage(message, officeOrigin);
+  for (const ancestor of ancestors) {
+    for (const origin of officeOrigins) ancestor.postMessage(message, origin);
+  }
 }
 
 window.addEventListener('message', event => {
   const data = event.data;
   if (event.source === window.parent && event.origin === streamlitOrigin && data?.type === 'streamlit:render') {
-    officeOrigin = data.args.office_origin;
+    officeOrigins = Array.isArray(data.args.office_origins) ? data.args.office_origins : [data.args.office_origin];
     if (data.args.authenticated) {
       notifyOffice({type: 'revive:generator-authenticated'});
     } else if (data.args.challenge && data.args.challenge !== pendingChallenge) {
@@ -31,7 +33,7 @@ window.addEventListener('message', event => {
     }
     return;
   }
-  if (event.origin !== officeOrigin || !ancestors.has(event.source) ||
+  if (!officeOrigins.includes(event.origin) || !ancestors.has(event.source) ||
       data?.type !== 'revive:generator-token' || !pendingChallenge ||
       data.nonce !== pendingChallenge || typeof data.token !== 'string') return;
 
