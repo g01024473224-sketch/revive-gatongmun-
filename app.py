@@ -148,6 +148,8 @@ else:
     uploaded_files = st.file_uploader(
         "Excel 파일 (여러 개 선택 가능)", type=["xlsx"], accept_multiple_files=True
     )
+    if uploaded_files:
+        st.caption(f"업로드된 매쓰플랫 파일 {len(uploaded_files)}개")
 
 # ---------- STEP 2: 진도계획표 ----------
 st.header("2️⃣ 진도계획표 (Google Sheet)")
@@ -264,39 +266,44 @@ if st.button("🔍 학생 목록 미리보기", type="secondary", use_container_
         st.error("매쓰플랫 Excel 파일을 하나 이상 업로드하세요.")
         st.stop()
 
-    progress_bar = st.progress(0.0)
+    file_count = len(uploaded_files)
+    progress_bar = st.progress(0, text=f"매쓰플랫 파일 저장 0/{file_count}개 완료")
     status = st.empty()
 
     try:
         # === 업로드 파일 저장 ===
-        status.info("📁 업로드 파일 저장 중...")
         for f in UPLOAD.glob("*.xlsx"):
             f.unlink()
         saved_files = []
-        for uf in uploaded_files:
+        for i, uf in enumerate(uploaded_files, 1):
             p = UPLOAD / uf.name
             with p.open("wb") as f:
                 f.write(uf.getbuffer())
             saved_files.append(p)
-        progress_bar.progress(0.15)
+            progress_bar.progress(
+                round(15 * i / file_count), text=f"매쓰플랫 파일 저장 {i}/{file_count}개 완료"
+            )
 
         # === 매쓰플랫 파싱 ===
-        status.info(f"📊 매쓰플랫 Excel 파싱 중... ({len(saved_files)}개)")
         for jf in OUTPUT.glob("*_parsed.json"):
             jf.unlink()
         import re as _re
-        for xlsx in saved_files:
+        progress_bar.progress(15, text=f"매쓰플랫 Excel 읽기 0/{file_count}개 완료")
+        for i, xlsx in enumerate(saved_files, 1):
+            status.info(f"📊 매쓰플랫 Excel 읽는 중 ({i}/{file_count}) · {xlsx.name}")
             data = parse_mathflat_excel(xlsx)
             m = _re.search(r"(초\d|중\d)", xlsx.name)
             key = m.group(1) if m else xlsx.stem
             out_path = OUTPUT / f"{key}_parsed.json"
             with out_path.open("w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-        progress_bar.progress(0.45)
+            progress_bar.progress(
+                15 + round(30 * i / file_count), text=f"매쓰플랫 Excel 읽기 {i}/{file_count}개 완료"
+            )
 
         # === 진도계획표 로드 ===
-        status.info("📅 진도계획표 가져오는 중...")
         if progress_source == "공개 URL에서 자동 다운로드":
+            status.info("📅 Google에서 진도계획표 다운로드 중…")
             import urllib.request
             m = _re.search(r"/d/([^/]+)", progress_url)
             if not m:
@@ -314,11 +321,12 @@ if st.button("🔍 학생 목록 미리보기", type="secondary", use_container_
             with progress_xlsx_path.open("wb") as f:
                 f.write(progress_file.getbuffer())
 
+        status.info("📅 진도계획표 Excel 읽는 중…")
         progress_data = parse_progress_workbook(progress_xlsx_path, int(year), int(month))
         progress_json = OUTPUT / f"progress_{int(year)}_{int(month):02d}.json"
         with progress_json.open("w", encoding="utf-8") as f:
             json.dump(progress_data, f, ensure_ascii=False, indent=2)
-        progress_bar.progress(0.8)
+        progress_bar.progress(80, text="학생별 데이터 병합 중…")
 
         # === 병합 ===
         # ★ 생성 대상(roster)의 유일한 기준은 **방금 읽은 진도계획표**다.
@@ -333,7 +341,7 @@ if st.button("🔍 학생 목록 미리보기", type="secondary", use_container_
         excluded_json = OUTPUT / f"excluded_students_{int(year)}_{int(month):02d}.json"
         with excluded_json.open("w", encoding="utf-8") as f:
             json.dump(excluded_students, f, ensure_ascii=False, indent=2)
-        progress_bar.progress(1.0)
+        progress_bar.progress(100, text="학생 목록 준비 완료")
 
         # 세션에 저장 — 학생 선택 UI에서 사용
         # ※ 이전 미리보기의 레코드/체크 상태는 여기서 완전히 교체된다(퇴원생 잔류 방지).

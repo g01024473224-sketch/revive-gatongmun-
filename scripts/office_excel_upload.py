@@ -20,7 +20,12 @@ def receive_excel_packet(state, packet, multiple):
     action = packet.get("action")
     if action == "remove":
         state["files"].pop(packet["name"], None)
-    elif action == "start":
+        return
+    if action not in ("start", "chunk", "finish", "upload"):
+        raise ValueError("파일 전송 요청을 확인해 주세요.")
+
+    # 한 조각에 들어가는 파일은 시작부터 저장 확인까지 한 번의 요청으로 처리한다.
+    if action in ("start", "upload"):
         name, size = packet["name"], packet["size"]
         if (
             not isinstance(name, str)
@@ -41,7 +46,7 @@ def receive_excel_packet(state, packet, multiple):
         file = BytesIO()
         file.name = name
         state["pending"] = (file, size)
-    elif action == "chunk":
+    if action in ("chunk", "upload"):
         file, size = state["pending"]
         data = packet["data"]
         if not isinstance(data, str) or len(data) > 4 * ((CHUNK_LIMIT + 2) // 3):
@@ -50,7 +55,7 @@ def receive_excel_packet(state, packet, multiple):
         if not chunk or len(chunk) > CHUNK_LIMIT or file.tell() + len(chunk) > size:
             raise ValueError("파일 전송 크기가 올바르지 않습니다.")
         file.write(chunk)
-    elif action == "finish":
+    if action in ("finish", "upload"):
         file, size = state["pending"]
         if file.tell() != size:
             raise ValueError("파일이 끝까지 전송되지 않았습니다. 다시 선택해 주세요.")
@@ -59,8 +64,6 @@ def receive_excel_packet(state, packet, multiple):
             state["files"].clear()
         state["files"][file.name] = file
         state["pending"] = None
-    else:
-        raise ValueError("파일 전송 요청을 확인해 주세요.")
 
 
 def office_excel_upload(label, *, key, multiple=False):

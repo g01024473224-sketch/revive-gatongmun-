@@ -13,6 +13,8 @@
     li { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
     li span { overflow-wrap: anywhere; }
     button { flex: none; min-height: 34px; font: inherit; }
+    progress { display: block; width: 100%; height: 12px; margin-top: 10px; accent-color: #1f3864; }
+    progress[hidden] { display: none; }
     #status { margin: 6px 0 0; font-size: 14px; overflow-wrap: anywhere; }
     [data-error] { color: #9e3030; }
   </style>
@@ -21,13 +23,15 @@
   <section>
     <label id="label" for="files"></label>
     <input id="files" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" disabled>
-    <ul id="uploaded" aria-label="업로드된 파일"></ul>
+    <progress id="progress" max="100" value="0" aria-label="엑셀 업로드 진행률" hidden></progress>
     <p id="status" role="status"></p>
+    <ul id="uploaded" aria-label="업로드된 파일"></ul>
   </section>
   <script>
     const origin = window.location.origin;
     const picker = document.querySelector('#files');
     const uploaded = document.querySelector('#uploaded');
+    const progress = document.querySelector('#progress');
     const status = document.querySelector('#status');
     const send = (type, fields) => window.parent.postMessage(
       {isStreamlitMessage: true, type: 'streamlit:' + type, ...fields}, origin
@@ -50,7 +54,11 @@
         remove.textContent = '삭제';
         remove.setAttribute('aria-label', name + ' 삭제');
         remove.disabled = busy;
-        remove.onclick = () => processTransfer(() => sendPacket({action: 'remove', name}));
+        remove.onclick = () => processTransfer(async () => {
+          await sendPacket({action: 'remove', name});
+          progress.hidden = true;
+          showStatus('파일을 삭제했습니다.');
+        });
         item.append(file, remove);
         return item;
       }));
@@ -79,7 +87,6 @@
       renderFiles();
       try {
         await work();
-        showStatus('');
       } catch (error) {
         showStatus(error.message, true);
       } finally {
@@ -92,17 +99,48 @@
       picker.value = '';
       if (!files.length) return;
       processTransfer(async () => {
-        for (const file of files) {
-          if (!/\.xlsx$/i.test(file.name)) throw new Error('엑셀 .xlsx 파일을 선택해 주세요.');
-          if (!file.size || file.size > args.limit) throw new Error('파일은 한 개당 50MB까지 올릴 수 있습니다.');
-          showStatus(file.name + ' 전송 중…');
-          await sendPacket({action: 'start', name: file.name, size: file.size});
-          for (let offset = 0; offset < file.size; offset += args.chunk_size) {
-            const data = await readChunk(file.slice(offset, offset + args.chunk_size));
-            await sendPacket({action: 'chunk', data});
-          }
-          await sendPacket({action: 'finish'});
+        const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+        let completed = 0;
+        let receivedBytes = 0;
+        progress.hidden = false;
+        progress.value = 0;
+
+        function report(message) {
+          const percent = completed === files.length ? 100 :
+            Math.min(99, Math.floor(receivedBytes * 100 / totalBytes) || 0);
+          progress.value = percent;
+          showStatus(`${message} · ${completed}/${files.length}개 완료 · ${percent}%`);
         }
+
+        for (const file of files) {
+          report(`${file.name} 전송 중`);
+          try {
+            if (!/\.xlsx$/i.test(file.name)) throw new Error('엑셀 .xlsx 파일을 선택해 주세요.');
+            if (!file.size || file.size > args.limit) throw new Error('파일은 한 개당 50MB까지 올릴 수 있습니다.');
+
+            const {name, size} = file;
+            if (size <= args.chunk_size) {
+              const data = await readChunk(file);
+              await sendPacket({action: 'upload', name, size, data});
+              receivedBytes += size;
+            } else {
+              await sendPacket({action: 'start', name, size});
+              for (let offset = 0; offset < size; offset += args.chunk_size) {
+                const chunk = file.slice(offset, offset + args.chunk_size);
+                const data = await readChunk(chunk);
+                await sendPacket({action: 'chunk', data});
+                receivedBytes += chunk.size;
+                report(`${name} 전송 중`);
+              }
+              report(`${name} 저장 확인 중`);
+              await sendPacket({action: 'finish'});
+            }
+            completed++;
+          } catch (error) {
+            throw new Error(`${error.message} (${file.name}, ${completed}/${files.length}개 완료)`);
+          }
+        }
+        report('업로드 완료');
       });
     });
     window.addEventListener('message', event => {

@@ -31,3 +31,15 @@ def test_office_upload_rejects_bad_filenames_and_replaces_single_file():
         receive_excel_packet(state, {"action": "chunk", "data": "QUJD"}, False)
         receive_excel_packet(state, {"action": "finish"}, False)
     assert list(state["files"]) == ["다음 진도계획표.xlsx"]
+
+
+def test_small_upload_completes_in_one_packet_and_keeps_previous_file_on_error():
+    state = {"files": {}, "pending": None}
+    packet = {"action": "upload", "name": "매쓰플랫_중1.xlsx", "size": 3, "data": "QUJD"}
+    receive_excel_packet(state, packet, True)
+    assert state["pending"] is None
+    assert state["files"][packet["name"]].getvalue() == b"ABC"
+
+    with pytest.raises(ValueError, match="끝까지"):
+        receive_excel_packet(state, {**packet, "size": 4, "data": "WFla"}, True)
+    assert state["files"][packet["name"]].getvalue() == b"ABC"
