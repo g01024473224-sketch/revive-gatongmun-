@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import streamlit as st
@@ -30,10 +31,7 @@ from dotenv import load_dotenv
 #   반드시 __file__ 기준 **절대경로**로 sys.path를 구성한다.
 BASE = Path(__file__).resolve().parent
 SCRIPTS = BASE / "scripts"
-OUTPUT = BASE / "output"
-UPLOAD = BASE / "_upload"
-OUTPUT.mkdir(exist_ok=True)
-UPLOAD.mkdir(exist_ok=True)
+SHARED_TEMPLATES = BASE / "output"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -103,6 +101,12 @@ office_subject = office_sign_in()
 authenticator = None if office_subject else standalone_sign_in()
 
 # --- 로그인 성공 후 ---
+# Keep the directory alive across Streamlit reruns of this session only.
+if "generator_workspace" not in st.session_state:
+    st.session_state["generator_workspace"] = TemporaryDirectory(prefix="revive-generator-")
+OUTPUT = Path(st.session_state["generator_workspace"].name)
+UPLOAD = OUTPUT / "uploads"
+UPLOAD.mkdir(exist_ok=True)
 # --- 사이드바: 기본 정보 ---
 st.sidebar.title("📝 리바이브 가통문")
 st.sidebar.markdown("매쓰플랫 + 진도계획표 → AI 코멘트 → 가통문 xlsx")
@@ -170,7 +174,8 @@ else:
 st.header("3️⃣ 공지사항")
 st.caption("학원 휴일, 시험 일정, 특강 공지 등. 모든 학생의 가통문에 동일하게 표시됩니다.")
 notice_path = OUTPUT / f"notice_{int(year)}_{int(month):02d}.txt"
-default_notice = notice_path.read_text(encoding="utf-8") if notice_path.exists() else (
+notice_source = notice_path if notice_path.exists() else SHARED_TEMPLATES / notice_path.name
+default_notice = notice_source.read_text(encoding="utf-8") if notice_source.exists() else (
     "● \n"
     "● \n"
     "● \n"
@@ -685,19 +690,9 @@ if "merge_records" in st.session_state:
 
             # === 가통문 렌더링 ===
             status.info("📄 가통문 xlsx 생성 중...")
-            from render_gatongmun import main as render_main
-            sys.argv = ["render_gatongmun.py", str(year_v), str(month_v)]
-            render_main()
+            from render_gatongmun import render_workbook
+            out_xlsx = render_workbook(year_v, month_v, OUTPUT)
             progress_bar.progress(1.0)
-
-            # 렌더러는 파일이 열려 있으면 _v2.._v99 로 저장하므로 최신 파일을 찾는다.
-            candidates = sorted(
-                OUTPUT.glob(f"가통문_{year_v}_{month_v:02d}*.xlsx"),
-                key=lambda p: p.stat().st_mtime,
-            )
-            out_xlsx = candidates[-1] if candidates else (
-                OUTPUT / f"가통문_{year_v}_{month_v:02d}.xlsx"
-            )
 
             n_excluded_total = (
                 len(st.session_state.get("excluded_students", [])) + len(auto_dropped)
@@ -808,7 +803,7 @@ elif _is_windows:
             import subprocess
             result = subprocess.run(
                 [sys.executable, str(SCRIPTS / "export_pdf.py"),
-                 str(int(year)), str(int(month))],
+                 str(int(year)), str(int(month)), str(OUTPUT)],
                 capture_output=True, text=True, timeout=600,
                 cwd=str(BASE),
             )

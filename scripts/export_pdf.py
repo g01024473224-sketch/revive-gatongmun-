@@ -89,13 +89,13 @@ def main():
     year = int(sys.argv[1])
     month = int(sys.argv[2])
 
-    base = Path(__file__).parent.parent
-    xlsx = base / "output" / f"가통문_{year}_{month:02d}.xlsx"
+    output_dir = Path(sys.argv[3]) if len(sys.argv) > 3 else Path(__file__).parent.parent / "output"
+    xlsx = output_dir / f"가통문_{year}_{month:02d}.xlsx"
     if not xlsx.exists():
         print(f"X {xlsx.name} 없음")
         sys.exit(1)
 
-    pdf_dir = base / "output" / "pdf"
+    pdf_dir = output_dir / "pdf"
     # 기존 PDF 정리
     for p in pdf_dir.glob("*.pdf"):
         p.unlink()
@@ -105,7 +105,7 @@ def main():
 
     print(f"PDF 변환 시작 ({xlsx.name})")
     pdfs = export_all_sheets_to_pdf(xlsx, pdf_dir, progress_cb=cb)
-    zip_path = base / "output" / f"가통문_{year}_{month:02d}.zip"
+    zip_path = output_dir / f"가통문_{year}_{month:02d}.zip"
     zip_pdfs(pdfs, zip_path)
     print(f"\n완료: {len(pdfs)}개 PDF → {pdf_dir}")
     print(f"      ZIP: {zip_path}")

@@ -525,10 +525,11 @@ def render_eval_table(ws: Worksheet, start_row: int, title: str,
     return r + 1
 
 
-def load_notice(year: int, month: int) -> str:
+def load_notice(year: int, month: int, output_dir: Path | None = None) -> str:
     """월별 공지사항 파일 로드. 없으면 기본 placeholder."""
     base = Path(__file__).parent.parent
-    notice_path = base / "output" / f"notice_{year}_{month:02d}.txt"
+    directory = output_dir if output_dir is not None else base / "output"
+    notice_path = directory / f"notice_{year}_{month:02d}.txt"
     if notice_path.exists():
         return notice_path.read_text(encoding="utf-8").strip()
     # 파일 없으면 placeholder
@@ -601,36 +602,28 @@ def render_student_sheet(wb: Workbook, student: dict, year: int, month: int,
 
 
 # ---------- 메인 ----------
-def main():
-    if len(sys.argv) < 3:
-        print("사용법: python render_gatongmun.py <연도> <월>")
-        sys.exit(1)
-    year = int(sys.argv[1])
-    month = int(sys.argv[2])
-
-    base = Path(__file__).parent.parent
-    merged_json = base / "output" / f"merged_{year}_{month:02d}.json"
+def render_workbook(year: int, month: int, output_dir: Path) -> Path:
+    merged_json = output_dir / f"merged_{year}_{month:02d}.json"
     if not merged_json.exists():
-        print(f"❌ {merged_json.name} 없음")
-        sys.exit(1)
+        raise FileNotFoundError(f"{merged_json.name} 없음")
 
     with merged_json.open(encoding="utf-8") as f:
         data = json.load(f)
 
-    notice_text = load_notice(year, month)
+    notice_text = load_notice(year, month, output_dir)
     wb = Workbook()
     wb.remove(wb.active)
 
     for student in data["students"]:
         render_student_sheet(wb, student, year, month, notice_text=notice_text)
 
-    out_path = base / "output" / f"가통문_{year}_{month:02d}.xlsx"
+    out_path = output_dir / f"가통문_{year}_{month:02d}.xlsx"
     try:
         wb.save(out_path)
     except PermissionError:
         # 파일이 열려있으면 v2, v3 ... 생성
         for i in range(2, 100):
-            alt = base / "output" / f"가통문_{year}_{month:02d}_v{i}.xlsx"
+            alt = output_dir / f"가통문_{year}_{month:02d}_v{i}.xlsx"
             try:
                 wb.save(alt)
                 out_path = alt
@@ -638,6 +631,8 @@ def main():
                 break
             except PermissionError:
                 continue
+        else:
+            raise
 
     # 레이아웃 분포
     n_a = sum(1 for s in data["students"] if s["has_evaluations"])
@@ -647,6 +642,18 @@ def main():
     print(f"   레이아웃 A (평가 있음): {n_a}명")
     print(f"   레이아웃 B (평가 없음): {n_b}명")
     print(f"   파일: {out_path}")
+    return out_path
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("사용법: python render_gatongmun.py <연도> <월>")
+        sys.exit(1)
+    try:
+        render_workbook(int(sys.argv[1]), int(sys.argv[2]), Path(__file__).parent.parent / "output")
+    except FileNotFoundError as exc:
+        print(f"❌ {exc}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
