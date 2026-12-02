@@ -116,6 +116,7 @@ if authenticator:
     authenticator.logout("로그아웃", "sidebar")
 else:
     st.sidebar.caption("REVIVE AI OFFICE 계정으로 연결됨")
+st.sidebar.caption("업로드와 생성 파일은 이 접속 세션에만 보관됩니다.")
 st.sidebar.divider()
 
 st.sidebar.subheader("📅 대상 월")
